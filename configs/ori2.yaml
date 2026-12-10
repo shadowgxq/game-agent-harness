@@ -1,0 +1,50 @@
+profile: ori2_room_a
+mode: observe
+live_input: false
+capture:
+  client_size: [1280, 720]
+  target_hz: 60
+  perception_hz: 30
+  frame_queue_size: 1
+  keyframe_hz: 2
+  ring_seconds: 20
+runtime:
+  control_hz: 60
+  rolling_window_ms: 200
+  max_observation_age_ms: 100
+  input_lease_ms: 150
+  max_active_skills: 1
+  max_candidates: 1
+  landing_samples: 3
+  target_stable_ms: 300
+  max_same_edge_failures: 2
+  no_progress_skills: 3
+  max_failed_reviews: 2
+  prefetch_margin_ms: 80
+worker:
+  url: http://127.0.0.1:8080/v1/chat/completions
+  model: game-worker
+  profile: qwen35_2b_q6_k
+  enable_thinking: false
+  context_tokens: 4096
+  image_size: [640, 360]
+  max_tokens: 32
+  deadline_ms: 900
+  max_inflight: 1
+manager:
+  provider: fixture
+  model: gpt-6-luna
+  effort: low
+  recovery_effort: medium
+  review_check_s: 30
+  deadline_ms: 5000
+  max_output_tokens: 1024
+  max_inflight: 1
+  automatic_retries: 0
+budget:
+  max_session_usd: 2.00
+  max_calls_rolling_hour: 120
+logging:
+  timezone: Asia/Shanghai
+  save_failure_clips: true
+  save_full_session: false

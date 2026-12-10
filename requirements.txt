@@ -1,0 +1,11 @@
+# Initial dependencies from V2.0 §4.1; resolve on Windows / Python 3.11.
+# Create requirements.lock after verified installation.
+huggingface_hub
+httpx
+pydantic
+PyYAML
+numpy
+opencv-python
+dxcam
+pytest
+openai

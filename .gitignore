@@ -1,0 +1,46 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Credentials & local state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# Models / local runtime and game data
+models/
+bin/
+runs/
+recordings/
+frames/
+screenshots/
+*.gguf
+*.safetensors
+*.mp4
+*.avi
+*.mkv
+left.png
+right.png
+left.jpg
+right.jpg
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
