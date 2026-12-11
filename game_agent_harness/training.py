@@ -11,10 +11,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import importlib.util
 import json
+import math
 from pathlib import Path
 import platform
 import sys
-from typing import Any, Optional
+import time
+from typing import Any, Optional, Sequence
 
 from game_agent_harness.config import DatasetConfig
 from game_agent_harness.dataset import (
@@ -186,14 +188,76 @@ def build_training_run_manifest(
     }
 
 
+def _freeze_vision_parameters(model: Any) -> int:
+    """Freeze vision tower/encoder parameters so LoRA updates only the language backbone."""
+    frozen = 0
+    for name, param in model.named_parameters():
+        lower = name.lower()
+        if any(tag in lower for tag in ("visual", "vision", "patch_embed", "merger")):
+            param.requires_grad = False
+            frozen += 1
+    return frozen
+
+
+def _build_vision_sft_collator(processor: Any, *, verify_supervised_tokens: bool = True):
+    """Build a collator that decodes PIL images and masks non-assistant tokens with -100."""
+    from PIL import Image  # type: ignore[import-not-found]
+    import torch  # type: ignore[import-not-found]
+
+    pad_id = getattr(processor.tokenizer, "pad_token_id", None)
+
+    def _collate(features: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        images = [Image.open(f["image_path"]).convert("RGB") for f in features]
+        full_texts = [
+            processor.apply_chat_template(f["messages"], tokenize=False, add_generation_prompt=False)
+            for f in features
+        ]
+        prompt_texts = [
+            processor.apply_chat_template(f["messages"][:1], tokenize=False, add_generation_prompt=True)
+            for f in features
+        ]
+
+        batch = processor(
+            text=full_texts,
+            images=images,
+            return_tensors="pt",
+            padding=True,
+        )
+        prompt_batch = processor(
+            text=prompt_texts,
+            images=images,
+            return_tensors="pt",
+            padding=True,
+        )
+
+        labels = batch["input_ids"].clone()
+        prompt_attn = prompt_batch["attention_mask"]
+        for i in range(len(features)):
+            prompt_len = int(prompt_attn[i].sum().item())
+            labels[i, :prompt_len] = -100
+        if pad_id is not None:
+            labels[labels == pad_id] = -100
+
+        if verify_supervised_tokens:
+            supervised = int((labels != -100).sum().item())
+            if supervised <= 0:
+                raise RuntimeError("Assistant-answer loss mask yielded 0 supervised tokens")
+
+        batch["labels"] = labels
+        return batch
+
+    return _collate
+
+
 def run_lora_training(
     dataset_cfg: DatasetConfig,
     *,
     curated_dir: Path,
     image_root: Path,
+    output_dir: Optional[Path] = None,
     mode: str = "smoke",
 ) -> dict[str, Any]:
-    """Gate real GPU training execution behind verified hardware and training dependencies."""
+    """Execute real GPU smoke (20-50 steps) or full LoRA training with save/reload verification."""
     plan = build_training_run_manifest(
         dataset_cfg,
         curated_dir=curated_dir,
@@ -207,7 +271,127 @@ def run_lora_training(
             f"cuda_available={plan['environment']['cuda_available']}, missing_packages={missing}. "
             "Run on the target GPU training venv (see requirements-training.txt)."
         )
-    raise TrainingEnvironmentError(
-        "GPU detected; attach the verified Unsloth/TRL Qwen3.5 notebook checkpoint revision "
-        "in configs/dataset_500.yaml (training.base_revision) before launching."
+
+    import torch  # type: ignore[import-not-found]
+    from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
+    from transformers import (  # type: ignore[import-not-found]
+        AutoModelForImageTextToText,
+        AutoProcessor,
+        Trainer,
+        TrainingArguments,
     )
+
+    train_records, _ = load_frozen_split_sft_records(
+        curated_dir, image_root=image_root, split_name="train"
+    )
+    val_records, _ = load_frozen_split_sft_records(
+        curated_dir, image_root=image_root, split_name="validation"
+    )
+    tr = dataset_cfg.raw["training"]
+    smoke = dataset_cfg.raw["smoke"]
+
+    run_root = output_dir or (Path(tr["output_root"]) / f"{dataset_cfg.experiment_id}_{mode}_{int(time.time())}")
+    run_root.mkdir(parents=True, exist_ok=True)
+    adapter_dir = run_root / "adapter"
+
+    use_bf16 = bool(plan["environment"]["bf16_supported"])
+    dtype = torch.bfloat16 if use_bf16 else torch.float16
+    revision = tr["base_revision"]
+
+    processor = AutoProcessor.from_pretrained(tr["base_model"], revision=revision)
+    base_model = AutoModelForImageTextToText.from_pretrained(
+        tr["base_model"],
+        revision=revision,
+        torch_dtype=dtype,
+        device_map="auto",
+    )
+    resolved_revision = getattr(base_model.config, "_commit_hash", None) or revision
+
+    if tr["freeze_vision"]:
+        _freeze_vision_parameters(base_model)
+    if tr["gradient_checkpointing"]:
+        base_model.config.use_cache = False
+        base_model.gradient_checkpointing_enable()
+
+    lora_cfg = LoraConfig(
+        r=int(tr["lora_rank"]),
+        lora_alpha=int(tr["lora_alpha"]),
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    model = get_peft_model(base_model, lora_cfg)
+    collator = _build_vision_sft_collator(
+        processor,
+        verify_supervised_tokens=bool(tr["verify_supervised_tokens"]),
+    )
+
+    training_args = TrainingArguments(
+        output_dir=str(run_root / "checkpoints"),
+        per_device_train_batch_size=int(tr["per_device_batch_size"]),
+        per_device_eval_batch_size=1,
+        gradient_accumulation_steps=int(tr["gradient_accumulation_steps"]),
+        learning_rate=float(tr["learning_rate"]),
+        max_steps=int(smoke["optimizer_steps"]) if mode == "smoke" else -1,
+        num_train_epochs=1 if mode == "smoke" else int(tr["epochs"]),
+        bf16=use_bf16,
+        fp16=not use_bf16,
+        logging_steps=1 if mode == "smoke" else 10,
+        eval_strategy="epoch" if mode == "full" else "no",
+        save_strategy="no",
+        seed=int(tr["seed"]),
+        remove_unused_columns=False,
+        report_to=[],
+    )
+
+    torch.cuda.reset_peak_memory_stats()
+    t0 = time.monotonic()
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_records,
+        eval_dataset=val_records,
+        data_collator=collator,
+    )
+    train_output = trainer.train()
+    elapsed_s = max(time.monotonic() - t0, 1e-6)
+    eval_metrics = trainer.evaluate()
+    peak_vram_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 3)
+
+    train_loss = float(train_output.training_loss)
+    if not math.isfinite(train_loss):
+        raise RuntimeError(f"Non-finite training loss detected: {train_loss}")
+
+    model.save_pretrained(str(adapter_dir))
+    processor.save_pretrained(str(adapter_dir))
+
+    # Verify clean Adapter reload in-process
+    reloaded = PeftModel.from_pretrained(base_model, str(adapter_dir))
+    reloaded.eval()
+    del reloaded
+
+    processed_samples = (
+        int(smoke["optimizer_steps"]) * int(tr["per_device_batch_size"]) * int(tr["gradient_accumulation_steps"])
+        if mode == "smoke"
+        else len(train_records) * int(tr["epochs"])
+    )
+    result = {
+        **plan,
+        "status": "completed",
+        "resolved_base_revision": resolved_revision,
+        "dtype": "bfloat16" if use_bf16 else "float16",
+        "train_loss": train_loss,
+        "eval_metrics": {k: float(v) for k, v in eval_metrics.items() if isinstance(v, (int, float))},
+        "peak_vram_gb": peak_vram_gb,
+        "elapsed_s": round(elapsed_s, 2),
+        "processed_samples": processed_samples,
+        "samples_per_second": round(processed_samples / elapsed_s, 3),
+        "adapter_dir": str(adapter_dir),
+        "reload_verified": True,
+    }
+    (run_root / "run_manifest.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return result

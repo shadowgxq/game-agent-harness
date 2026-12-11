@@ -21,7 +21,8 @@
 |---|---|
 | [V3.0 实施规格](docs/GAME_AGENT_V3.md) | 当前设计基线、架构、配置和边界 |
 | [一步步执行流程](docs/EXECUTION_WORKFLOW.md) | 从环境探测到数据、训练、受控运行的顺序 |
-| [500 条数据与训练](docs/DATASET_500.md) | 采集、标签、分割、LoRA 与部署复验 |
+| [500 条数据与训练](docs/DATASET_500.md) | 采集、标签、分割、LoRA 与部署复验规格 |
+| [采集与训练实操手册](docs/COLLECT_AND_TRAIN_GUIDE.md) | 从录屏/截图到 CSV 审核、冻结、基线评估与 LoRA 训练的完整命令行步骤 |
 | [异常检测与人工接管](docs/RISK_GUARD.md) | 可见提示、停止状态机、非固定流程与随机性边界 |
 | [鼠标轨迹与键盘间隔算法](docs/INPUT_VARIATION.md) | V3.0 补充：平滑曲线、有界时间变化、离线仿真伪代码与实施流程；待实现 |
 | [需求与验收](docs/REQUIREMENTS.md) | 可检查的交付条件 |

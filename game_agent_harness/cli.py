@@ -16,11 +16,12 @@ import json
 from pathlib import Path
 import platform
 import sys
+import time
 from typing import Any, Optional, Sequence
 
 from game_agent_harness.clock import FakeClock, SystemClock
 from game_agent_harness.config import load_dataset_config, load_runtime_config
-from game_agent_harness.contracts import CandidateOption, Observation
+from game_agent_harness.contracts import CandidateOption, CandidateSnapshot, Observation, Plan
 from game_agent_harness.dataset import (
     deduplicate_samples,
     freeze_dataset_bundle,
@@ -31,6 +32,12 @@ from game_agent_harness.evals import (
     PredictionRecord,
     evaluate_predictions,
     render_eval_report_markdown,
+)
+from game_agent_harness.ingest import (
+    extract_frames_from_video,
+    generate_annotation_csv,
+    import_annotations_csv,
+    ingest_image_folder,
 )
 from game_agent_harness.input_service import FakeInputService
 from game_agent_harness.input_variation import (
@@ -57,8 +64,9 @@ from game_agent_harness.training import (
     build_training_run_manifest,
     check_training_environment,
     load_frozen_split_sft_records,
+    run_lora_training,
 )
-from game_agent_harness.worker import LlamaCppWorkerClient
+from game_agent_harness.worker import LlamaCppWorkerClient, WorkerError
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -93,6 +101,54 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "training_environment": train_env.to_dict(),
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dataset_ingest_images(args: argparse.Namespace) -> int:
+    payload = ingest_image_folder(
+        Path(args.source_dir),
+        Path(args.output_dir),
+        session_id=args.session_id,
+        episode_id=args.episode_id,
+        step_ms=args.step_ms,
+    )
+    print(json.dumps({"session_id": payload["session_id"], "frames": len(payload["frames"]), "output_dir": args.output_dir}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dataset_extract_video(args: argparse.Namespace) -> int:
+    payload = extract_frames_from_video(
+        Path(args.video),
+        Path(args.output_dir),
+        session_id=args.session_id,
+        episode_id=args.episode_id,
+        sample_fps=args.fps,
+        max_frames=args.max_frames,
+    )
+    print(json.dumps({"session_id": payload["session_id"], "frames": len(payload["frames"]), "output_dir": args.output_dir}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dataset_make_csv(args: argparse.Namespace) -> int:
+    count = generate_annotation_csv(
+        Path(args.frame_index),
+        Path(args.output_csv),
+        scene_config_path=Path(args.scene_config) if args.scene_config else None,
+        default_goal=args.goal,
+        id_prefix=args.id_prefix,
+        start_index=args.start_index,
+    )
+    print(json.dumps({"rows_written": count, "output_csv": args.output_csv}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dataset_import_csv(args: argparse.Namespace) -> int:
+    summary = import_annotations_csv(
+        [Path(p) for p in args.csv],
+        Path(args.output_jsonl),
+        approved_only=not args.include_unapproved,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -177,6 +233,99 @@ def _cmd_eval_offline(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval_run_worker(args: argparse.Namespace) -> int:
+    curated = Path(args.curated_dir)
+    all_samples = load_samples_jsonl(curated / "samples.jsonl")
+    splits_data = json.loads((curated / "splits.json").read_text(encoding="utf-8"))
+    split_ids = set(splits_data["splits"][args.split])
+    target_samples = [s for s in all_samples if s.id in split_ids]
+
+    worker = LlamaCppWorkerClient(
+        url=args.worker_url,
+        model=args.worker_model,
+        frame_root=Path(args.image_root),
+        enable_thinking=False,
+        max_tokens=32,
+        deadline_ms=args.deadline_ms,
+    )
+    preds: list[PredictionRecord] = []
+    for sample in target_samples:
+        obs = Observation(
+            observation_id=sample.id,
+            session_id=sample.session_id,
+            captured_mono_ms=sample.captured_mono_ms,
+            frame_ref=sample.frame_ref,
+        )
+        plan = Plan(
+            plan_id=f"eval_plan_{sample.id}",
+            session_id=sample.session_id,
+            plan_generation=1,
+            guard_epoch=1,
+            goal=sample.goal,
+            created_mono_ms=sample.captured_mono_ms,
+            expires_mono_ms=sample.captured_mono_ms + 60_000,
+        )
+        snap = CandidateSnapshot(
+            candidate_set_id=sample.candidate_set_id,
+            session_id=sample.session_id,
+            guard_epoch=1,
+            observation_id=obs.observation_id,
+            created_mono_ms=sample.captured_mono_ms,
+            options=sample.candidates,
+            max_candidate_options=max(8, len(sample.candidates)),
+        )
+        t0 = time.monotonic()
+        try:
+            ch = worker.select_choice(
+                observation=obs,
+                plan=plan,
+                snapshot=snap,
+                now_mono_ms=sample.captured_mono_ms,
+            )
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            preds.append(PredictionRecord(sample.id, json.dumps({"choice": ch.choice}), latency_ms=dt_ms))
+        except WorkerError as exc:
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            is_to = "Timeout" in str(exc)
+            preds.append(PredictionRecord(sample.id, "", latency_ms=dt_ms, timed_out=is_to))
+
+    if args.save_predictions:
+        p_out = Path(args.save_predictions)
+        p_out.parent.mkdir(parents=True, exist_ok=True)
+        p_out.write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "sample_id": p.sample_id,
+                        "raw_output": p.raw_output,
+                        "latency_ms": round(p.latency_ms, 2),
+                        "timed_out": p.timed_out,
+                        "expired": p.expired,
+                    },
+                    ensure_ascii=False,
+                )
+                for p in preds
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    summary = evaluate_predictions(target_samples, preds)
+    md = render_eval_report_markdown(
+        summary,
+        run_id=args.run_id,
+        model_label=args.model_label,
+        split_name=args.split,
+        status_label="真实模型离线评估",
+    )
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+    print(md)
+    return 0
+
+
 def _cmd_train_check(_args: argparse.Namespace) -> int:
     print(json.dumps(check_training_environment().to_dict(), ensure_ascii=False, indent=2))
     return 0
@@ -191,6 +340,19 @@ def _cmd_train_plan(args: argparse.Namespace) -> int:
         mode=args.mode,
     )
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_train_execute(args: argparse.Namespace) -> int:
+    ds_cfg = load_dataset_config(args.dataset_config)
+    result = run_lora_training(
+        ds_cfg,
+        curated_dir=Path(args.curated_dir),
+        image_root=Path(args.image_root),
+        output_dir=Path(args.output_dir) if args.output_dir else None,
+        mode=args.mode,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -360,6 +522,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds = sub.add_parser("dataset", help="skill_choice_v1 dataset tools")
     ds_sub = p_ds.add_subparsers(dest="dataset_cmd", required=True)
 
+    p_ds_img = ds_sub.add_parser("ingest-images", help="Import a folder of screenshots into a session")
+    p_ds_img.add_argument("--source-dir", required=True)
+    p_ds_img.add_argument("--output-dir", required=True)
+    p_ds_img.add_argument("--session-id", required=True)
+    p_ds_img.add_argument("--episode-id", default="episode_001")
+    p_ds_img.add_argument("--step-ms", type=int, default=500)
+    p_ds_img.set_defaults(func=_cmd_dataset_ingest_images)
+
+    p_ds_vid = ds_sub.add_parser("extract-video", help="Extract frames with PTS from a lawful offline video")
+    p_ds_vid.add_argument("--video", required=True)
+    p_ds_vid.add_argument("--output-dir", required=True)
+    p_ds_vid.add_argument("--session-id", required=True)
+    p_ds_vid.add_argument("--episode-id", default="episode_001")
+    p_ds_vid.add_argument("--fps", type=float, default=1.0)
+    p_ds_vid.add_argument("--max-frames", type=int, default=None)
+    p_ds_vid.set_defaults(func=_cmd_dataset_extract_video)
+
+    p_ds_csv = ds_sub.add_parser("make-csv", help="Generate pre-filled Excel/WPS annotation CSV")
+    p_ds_csv.add_argument("--frame-index", required=True)
+    p_ds_csv.add_argument("--output-csv", required=True)
+    p_ds_csv.add_argument("--scene-config", default=None)
+    p_ds_csv.add_argument("--goal", default="到达目标平台并站稳")
+    p_ds_csv.add_argument("--id-prefix", default="s")
+    p_ds_csv.add_argument("--start-index", type=int, default=1)
+    p_ds_csv.set_defaults(func=_cmd_dataset_make_csv)
+
+    p_ds_imp = ds_sub.add_parser("import-csv", help="Import reviewed annotation CSV(s) to skill_choice_v1 JSONL")
+    p_ds_imp.add_argument("--csv", nargs="+", required=True)
+    p_ds_imp.add_argument("--output-jsonl", required=True)
+    p_ds_imp.add_argument("--include-unapproved", action="store_true", default=False)
+    p_ds_imp.set_defaults(func=_cmd_dataset_import_csv)
+
     p_ds_val = ds_sub.add_parser("validate", help="Validate samples JSONL and images")
     p_ds_val.add_argument("--samples", required=True)
     p_ds_val.add_argument("--root", required=True)
@@ -390,7 +584,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev_off.add_argument("--output", default=None)
     p_ev_off.set_defaults(func=_cmd_eval_offline)
 
-    p_tr = sub.add_parser("train", help="P2 training environment check and manifest planning")
+    p_ev_wk = eval_sub.add_parser("run-worker", help="Evaluate local llama.cpp Worker directly on a frozen split")
+    p_ev_wk.add_argument("--curated-dir", required=True)
+    p_ev_wk.add_argument("--image-root", required=True)
+    p_ev_wk.add_argument("--split", choices=("validation", "test"), default="validation")
+    p_ev_wk.add_argument("--worker-url", default="http://127.0.0.1:8080/v1/chat/completions")
+    p_ev_wk.add_argument("--worker-model", default="game-worker")
+    p_ev_wk.add_argument("--deadline-ms", type=int, default=2000)
+    p_ev_wk.add_argument("--run-id", default="worker_eval")
+    p_ev_wk.add_argument("--model-label", default="qwen_baseline")
+    p_ev_wk.add_argument("--save-predictions", default=None)
+    p_ev_wk.add_argument("--output", default=None)
+    p_ev_wk.set_defaults(func=_cmd_eval_run_worker)
+
+    p_tr = sub.add_parser("train", help="P2 training environment check, manifest planning, and GPU LoRA")
     tr_sub = p_tr.add_subparsers(dest="train_cmd", required=True)
     p_tr_chk = tr_sub.add_parser("check", help="Check GPU/CUDA/training library availability")
     p_tr_chk.set_defaults(func=_cmd_train_check)
@@ -401,6 +608,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_plan.add_argument("--image-root", required=True)
     p_tr_plan.add_argument("--mode", choices=("smoke", "full"), default="smoke")
     p_tr_plan.set_defaults(func=_cmd_train_plan)
+
+    p_tr_smoke = tr_sub.add_parser("smoke", help="Run 20-50 step GPU LoRA smoke probe (requires CUDA)")
+    p_tr_smoke.add_argument("--dataset-config", default="configs/dataset_500.yaml")
+    p_tr_smoke.add_argument("--curated-dir", required=True)
+    p_tr_smoke.add_argument("--image-root", required=True)
+    p_tr_smoke.add_argument("--output-dir", default=None)
+    p_tr_smoke.set_defaults(func=_cmd_train_execute, mode="smoke")
+
+    p_tr_run = tr_sub.add_parser("run", help="Run full GPU LoRA training from clean base (requires CUDA)")
+    p_tr_run.add_argument("--dataset-config", default="configs/dataset_500.yaml")
+    p_tr_run.add_argument("--curated-dir", required=True)
+    p_tr_run.add_argument("--image-root", required=True)
+    p_tr_run.add_argument("--output-dir", default=None)
+    p_tr_run.set_defaults(func=_cmd_train_execute, mode="full")
 
     p_sim = sub.add_parser("sim", help="Offline FakeInput simulations")
     sim_sub = p_sim.add_subparsers(dest="sim_cmd", required=True)

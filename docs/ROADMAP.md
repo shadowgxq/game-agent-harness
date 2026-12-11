@@ -1,6 +1,6 @@
 # V3.0 开发路线与实际状态
 
-本次进展：**V3.0 全量代码层模块与统一 CLI 已实现并通过 48 项 `pytest` 自动化验证**（涵盖配置校验、核心协议、`RiskGuard` 9 项故障矩阵、`FakeInput` 与 Win32 `SendInput` 适配器及输入层频次/速度安全熔断、`Runtime`、`LlamaCppWorkerClient`、`OpenAIManagerClient` 与预算限流、离线/Windows 纯视觉采集与通用 YAML 场景感知/OpenCV 模板匹配/风险检测、JSONL 脱敏日志与留证、`INPUT_VARIATION` 算法仿真、`skill_choice_v1` 数据管道/离线评估/P2 训练计划器及 `python -m game_agent_harness` 统一 CLI）。Windows 实机抓屏、真实 `SendInput` 交互、GPU/Qwen 推理与 LoRA 训练、真实 500 条游戏素材及云端 Manager 真实 API 压测仍明确标为**未测**。执行步骤见 [EXECUTION_WORKFLOW.md](EXECUTION_WORKFLOW.md)，统一验收见 [REQUIREMENTS.md](REQUIREMENTS.md)。
+本次进展：**V3.0 全量代码层模块、数据采集/CSV 审核/GPU LoRA 训练入口、实操手册与统一 CLI 已实现并通过 49 项 `pytest` 自动化验证**（涵盖配置校验、核心协议、`RiskGuard` 9 项故障矩阵、`FakeInput` 与 Win32 `SendInput` 适配器及输入层频次/速度安全熔断、`Runtime`、`LlamaCppWorkerClient`、`OpenAIManagerClient` 与预算限流、离线/Windows 纯视觉采集与通用 YAML 场景感知/OpenCV 模板匹配/风险检测、JSONL 脱敏日志与留证、`INPUT_VARIATION` 算法仿真、`skill_choice_v1` 视频抽帧/截图导入/CSV 审核/冻结/离线评估/GPU LoRA 训练脚本及 `python -m game_agent_harness` 统一 CLI）。Windows 实机抓屏、真实 `SendInput` 交互、GPU/Qwen 推理与 LoRA 训练实跑、真实 500 条游戏素材及云端 Manager 真实 API 压测仍明确标为**未测**。执行步骤见 [EXECUTION_WORKFLOW.md](EXECUTION_WORKFLOW.md)，实操步骤见 [COLLECT_AND_TRAIN_GUIDE.md](COLLECT_AND_TRAIN_GUIDE.md)，统一验收见 [REQUIREMENTS.md](REQUIREMENTS.md)。
 
 ## P0 — 协议、约束与硬件探测
 
@@ -69,6 +69,6 @@
 - 同步README、AGENTS、需求、路线、评估模板和配置契约。
 - 原V2保留并标为历史版本；原只读探针继续存在。
 - 后续补充鼠标轨迹与键盘间隔的公式、伪代码和实施流程；输入仿真代码仍未实现。
-- 全量代码层与统一 CLI：`pyproject.toml`、`configs/scenes/ori2_room_a.yaml`、`game_agent_harness/{__main__,cli,clock,contracts,config,input_service,win32_input,risk_guard,runtime,budget,manager,worker,capture,perception,logging_store,input_variation,dataset,evals,training}.py` 及 `tests/test_*.py`（macOS 本地 Python 3.9.6 `.venv` 下 `pytest` 48/48 通过；Windows / Python 3.11 依赖锁定、GPU/Qwen 推理与 LoRA 训练、真实 500 条数据、真实云端 API 延迟/费用及实机交互仍未测）。
+- 全量代码层、采集/训练工具与手册：`pyproject.toml`、`configs/scenes/ori2_room_a.yaml`、`docs/COLLECT_AND_TRAIN_GUIDE.md`、`game_agent_harness/{__main__,cli,clock,contracts,config,input_service,win32_input,risk_guard,runtime,budget,manager,worker,capture,perception,logging_store,input_variation,ingest,dataset,evals,training}.py` 及 `tests/test_*.py`（macOS 本地 Python 3.9.6 `.venv` 下 `pytest` 49/49 通过；Windows / Python 3.11 依赖锁定、GPU/Qwen 推理与 LoRA 实训、真实 500 条数据、真实云端 API 延迟/费用及实机交互仍未测）。
 
 数据、训练、Runtime、Guard及硬件成绩仍待实现/实测，以上勾选项不能随文档合并而自动完成。开发排期按阶段实际障碍更新，不承诺固定14天或固定训练分钟数。
