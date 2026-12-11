@@ -1,0 +1,54 @@
+# Reusable V3.0 scene config example.
+# - Fill platforms + edges for calibrated platform-level candidate generation.
+# - Or omit platforms/edges and keep only default_skills for pure-vision generic AI selection.
+scene_id: ori2_room_a
+client_size: [1280, 720]
+player_template_path: null
+player_match_threshold: 0.80
+
+platforms:
+  - platform_id: P0
+    x_min: 0.05
+    y_min: 0.55
+    x_max: 0.35
+    y_max: 0.90
+  - platform_id: P1
+    x_min: 0.40
+    y_min: 0.35
+    x_max: 0.70
+    y_max: 0.70
+  - platform_id: P2
+    x_min: 0.72
+    y_min: 0.20
+    x_max: 0.95
+    y_max: 0.60
+
+edges:
+  - edge_id: E01
+    from_platform: P0
+    to_platform: P1
+    skill: traverse_edge
+    key: right
+    description: "从 P0 向右跳到 P1；已验证 P1 可继续到 P2"
+  - edge_id: E02
+    from_platform: P1
+    to_platform: P2
+    skill: traverse_edge
+    key: right
+    description: "从 P1 向右跳到目标平台 P2"
+
+default_skills:
+  - id: move_right
+    skill: move_short
+    args: {key: right}
+    description: "短按右键向右移动"
+  - id: move_left
+    skill: move_short
+    args: {key: left}
+    description: "短按左键向左移动"
+  - id: jump
+    skill: jump_short
+    args: {key: space}
+    description: "短按空格跳跃"
+
+risk_templates: []

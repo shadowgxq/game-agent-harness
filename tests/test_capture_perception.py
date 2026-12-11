@@ -133,3 +133,62 @@ def test_scene_perception_and_template_risk_detector(tmp_path: Path) -> None:
     assert len(alerts) == 1
     assert alerts[0].kind == "verification"
     assert alerts[0].evidence_region == (100, 100, 500, 400)
+
+
+def test_scene_yaml_loader_opencv_locator_and_generic_skills_fallback(tmp_path: Path) -> None:
+    from game_agent_harness.perception import OpenCVTemplateLocator, load_scene_spec_yaml
+
+    repo_scene = Path(__file__).resolve().parent.parent / "configs" / "scenes" / "ori2_room_a.yaml"
+    spec = load_scene_spec_yaml(repo_scene)
+    assert spec.scene_id == "ori2_room_a"
+    assert len(spec.platforms) == 3
+    assert len(spec.edges) == 2
+    assert len(spec.default_skills) == 3
+
+    # Test automatic OpenCVTemplateLocator hook (injected matcher_fn)
+    def fake_matcher(_frame_bytes: bytes, tmpl_path: Path, threshold: float):
+        if tmpl_path.name == "player.png" and threshold <= 0.85:
+            return (256.0, 500.0, 0.93, (240, 480, 272, 520))
+        if tmpl_path.name == "alert.png":
+            return (640.0, 360.0, 0.95, (500, 300, 780, 420))
+        return None
+
+    locator = OpenCVTemplateLocator(template_root=tmp_path, match_fn=fake_matcher)
+    spec_with_tmpl = CalibratedSceneSpec(
+        scene_id="generic_scene",
+        client_size=(1280, 720),
+        platforms=spec.platforms,
+        edges=spec.edges,
+        default_skills=spec.default_skills,
+        player_template_path="player.png",
+        risk_templates=(
+            RegisteredRiskTemplate(name="img_alert", alert_kind="unknown_modal", image_path="alert.png"),
+        ),
+    )
+    perception = ScenePerception(spec_with_tmpl, locator=locator)
+    (tmp_path / "f_auto.png").write_bytes(b"frame-bytes")
+    src = OfflineFrameSource((OfflineFrameEntry("f_auto.png", 0),), root_dir=tmp_path, origin_mono_ms=1000)
+    fr = src.next_frame()
+    assert fr is not None
+
+    obs = perception.estimate_observation(fr, session_id="s_auto")
+    assert obs.player_state["platform_id"] == "P0"
+    assert obs.player_state["match_score"] == 0.93
+
+    # Risk detector matches image template via locator and fills evidence_region
+    det = TemplateRiskDetector(spec_with_tmpl.risk_templates, locator=locator)
+    alerts = det.detect(fr)
+    assert len(alerts) == 1
+    assert alerts[0].kind == "unknown_modal"
+    assert alerts[0].evidence_region == (500, 300, 780, 420)
+
+    # Pure-vision generic AI mode: no platforms/edges -> falls back to default_skills
+    generic_only = CalibratedSceneSpec(
+        scene_id="no_coords_scene",
+        client_size=(1280, 720),
+        default_skills=spec.default_skills,
+    )
+    gen_perc = ScenePerception(generic_only)
+    gen_obs = gen_perc.estimate_observation(fr, session_id="s_gen")
+    gen_cands = gen_perc.build_candidates(gen_obs)
+    assert [c.id for c in gen_cands] == ["move_right", "move_left", "jump", "wait", "ask"]

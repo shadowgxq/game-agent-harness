@@ -46,13 +46,19 @@ from game_agent_harness.input_variation import (
 )
 from game_agent_harness.logging_store import JsonlEventLogger
 from game_agent_harness.manager import build_manager_client
+from game_agent_harness.perception import (
+    OpenCVTemplateLocator,
+    ScenePerception,
+    load_scene_spec_yaml,
+)
 from game_agent_harness.risk_guard import RiskGuard
-from game_agent_harness.runtime import AgentRuntime, RuleWorker
+from game_agent_harness.runtime import AgentRuntime, RuleWorker, WorkerClient
 from game_agent_harness.training import (
     build_training_run_manifest,
     check_training_environment,
     load_frozen_split_sft_records,
 )
+from game_agent_harness.worker import LlamaCppWorkerClient
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -256,23 +262,44 @@ def _cmd_run(args: argparse.Namespace) -> int:
     fake_input = FakeInputService(clock, lease_duration_ms=cfg.runtime["input_lease_ms"])
     guard = RiskGuard(clock, fake_input, max_observation_age_ms=cfg.runtime["max_observation_age_ms"])
     manager = build_manager_client(cfg, clock)
+
+    worker: WorkerClient
+    if args.worker == "llama-cpp":
+        worker = LlamaCppWorkerClient(
+            url=args.worker_url or cfg.worker["url"],
+            model=args.worker_model or cfg.worker["model"],
+            frame_root=Path(args.frame_root) if args.frame_root else None,
+            enable_thinking=cfg.worker["enable_thinking"],
+            max_tokens=cfg.worker["max_tokens"],
+            deadline_ms=cfg.worker["deadline_ms"],
+        )
+    else:
+        worker = RuleWorker()
+
+    perception: Optional[ScenePerception] = None
+    scene_id = "room_a"
+    if args.scene_config:
+        scene_spec = load_scene_spec_yaml(args.scene_config)
+        scene_id = scene_spec.scene_id
+        perception = ScenePerception(scene_spec, locator=OpenCVTemplateLocator())
+
     runtime = AgentRuntime(
         cfg,
         clock,
         guard,
         fake_input,
         manager=manager,
-        worker=RuleWorker(),
+        worker=worker,
         session_id=args.session_id,
     )
     logger = JsonlEventLogger(Path(args.log_file), clock) if args.log_file else None
 
-    obs0 = Observation("obs_0", args.session_id, clock.now_mono_ms(), "fixture://obs_0.png", scene_id="room_a")
+    obs0 = Observation("obs_0", args.session_id, clock.now_mono_ms(), "fixture://obs_0.png", scene_id=scene_id)
     guard.arm(obs0, environment_kind="sandbox", live_input=False, window_focused=True)
     plan = runtime.request_plan(obs0, goal_hint=args.goal)
     runtime.accept_plan(plan)
 
-    options = (
+    default_options = (
         CandidateOption("a", "traverse_edge", {"edge_id": "E01", "key": "right"}, "P0->P1"),
         CandidateOption("wait", "wait_and_observe", {}, "等待新画面"),
     )
@@ -284,7 +311,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             args.session_id,
             clock.now_mono_ms(),
             f"fixture://obs_{step_idx + 1}.png",
-            scene_id="room_a",
+            scene_id=scene_id,
+        )
+        options = (
+            perception.build_candidates(obs, blocked_edges=tuple(runtime.blocked_edges))
+            if perception is not None
+            else default_options
         )
         ev = runtime.step(obs, candidate_options=options, skill_duration_ms=60)
         if logger is not None:
@@ -300,6 +332,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "session_id": args.session_id,
                 "mode": cfg.mode,
                 "live_input": cfg.live_input,
+                "worker": args.worker,
+                "scene_id": scene_id,
                 "ticks": args.ticks,
                 "guard_state": guard.state.value,
                 "completed_skills": len(runtime.results),
@@ -378,6 +412,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--config", default="configs/ori2.yaml")
     p_run.add_argument("--hardware-overlay", default=None)
     p_run.add_argument("--game-overlay", default=None)
+    p_run.add_argument("--scene-config", default=None, help="Optional YAML scene calibration / generic skills config")
+    p_run.add_argument("--worker", choices=("rule", "llama-cpp"), default="rule")
+    p_run.add_argument("--worker-url", default=None)
+    p_run.add_argument("--worker-model", default=None)
+    p_run.add_argument("--frame-root", default=None)
     p_run.add_argument("--session-id", default="cli_session")
     p_run.add_argument("--goal", default="到达目标平台")
     p_run.add_argument("--ticks", type=int, default=4)

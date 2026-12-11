@@ -68,11 +68,20 @@ def test_unified_cli_end_to_end_commands(tmp_path: Path, capsys: pytest.CaptureF
     assert sim_out["mouse_locked_points"] == 21
     assert sim_out["key_bounded_events"] == 4
 
-    # 3. run dry-run with JSONL log
+    # 3. run dry-run with JSONL log and reusable scene YAML
     log_file = tmp_path / "run.jsonl"
-    assert cli_main(["run", "--config", str(REPO_ROOT / "configs" / "ori2.yaml"), "--ticks", "3", "--log-file", str(log_file)]) == 0
+    assert cli_main([
+        "run",
+        "--config", str(REPO_ROOT / "configs" / "ori2.yaml"),
+        "--scene-config", str(REPO_ROOT / "configs" / "scenes" / "ori2_room_a.yaml"),
+        "--worker", "rule",
+        "--ticks", "3",
+        "--log-file", str(log_file),
+    ]) == 0
     run_out = json.loads(capsys.readouterr().out)
     assert run_out["guard_state"] == "STOPPED"
+    assert run_out["scene_id"] == "ori2_room_a"
+    assert run_out["worker"] == "rule"
     assert run_out["held_controls_after_stop"] == []
     assert log_file.is_file()
 
