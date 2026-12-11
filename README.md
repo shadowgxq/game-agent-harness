@@ -23,6 +23,7 @@
 | [一步步执行流程](docs/EXECUTION_WORKFLOW.md) | 从环境探测到数据、训练、受控运行的顺序 |
 | [500 条数据与训练](docs/DATASET_500.md) | 采集、标签、分割、LoRA 与部署复验 |
 | [异常检测与人工接管](docs/RISK_GUARD.md) | 可见提示、停止状态机、非固定流程与随机性边界 |
+| [鼠标轨迹与键盘间隔算法](docs/INPUT_VARIATION.md) | V3.0 补充：平滑曲线、有界时间变化、离线仿真伪代码与实施流程；待实现 |
 | [需求与验收](docs/REQUIREMENTS.md) | 可检查的交付条件 |
 | [开发路线](docs/ROADMAP.md) | 分批实现及实际状态 |
 | [AGENTS.md](AGENTS.md) | Codex 开发约束 |
