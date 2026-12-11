@@ -1,0 +1,12 @@
+# Optional, separate environment only. No target-GPU compatibility lock yet.
+# First follow the official Qwen3.5 Unsloth recipe for your OS/GPU/PyTorch.
+# Resolve and record the complete working package set after a real training probe.
+# https://unsloth.ai/docs/models/qwen3.5/fine-tune
+unsloth
+transformers>=5
+trl
+peft
+datasets
+accelerate
+Pillow
+PyYAML

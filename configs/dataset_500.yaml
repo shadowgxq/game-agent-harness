@@ -1,0 +1,83 @@
+# V3.0 experiment contract, not arguments already accepted by a Trainer.
+schema_version: skill_choice_v1
+experiment_id: skill_choice_500_v1
+status: planned
+sources:
+  allowed_kinds: [authorized_demonstration, lawful_offline_recording]
+  gameplay_state_source: screen_pixels
+  raw_root: data/raw
+  record_input_events: false
+  input_events_role: audit_only
+curation:
+  target_samples: 500
+  approved_only: true
+  label_source: human_review
+  require_candidate_snapshot: true
+  require_candidate_descriptions: true
+  require_multichoice_subset: true
+  exclude_risk_and_sensitive_scenes: true
+  output_root: data/curated/v1
+split:
+  group_by: session_id
+  keep_related_episodes_together: true
+  ratios:
+    train: 0.8
+    validation: 0.1
+    test: 0.1
+  seed: 37
+  exact_counts_required: false
+  freeze_test: true
+input:
+  max_images: 1
+  image_size_candidate: [640, 360]
+  preserve_task_context: true
+  include_goal: true
+  include_candidate_descriptions: true
+  future_information_allowed: false
+  max_length: null
+  validate_actual_image_tokens: true
+annotation_helpers:
+  yolo_enabled: false
+  sam2_enabled: false
+  teacher_labels_require_human_review: true
+training:
+  backend: unsloth_official_qwen35_recipe
+  base_model: Qwen/Qwen3.5-2B
+  base_revision: null
+  resolve_and_record_revision_before_run: true
+  precision: hardware_validated
+  load_in_4bit: false
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 4
+  gradient_checkpointing: true
+  freeze_vision: true
+  lora_target: language_only
+  lora_rank: 8
+  lora_alpha: 16
+  learning_rate: 0.0001
+  epochs: 2
+  assistant_answer_loss_only: true
+  verify_supervised_tokens: true
+  seed: 37
+  output_root: runs/train
+smoke:
+  optimizer_steps: 30
+  source_split: train
+  include_backward_and_optimizer: true
+  verify_eval_save_reload: true
+  record_peak_vram: true
+  record_actual_samples_per_second: true
+  restart_from_clean_base_for_full_run: true
+evaluation:
+  baseline_required: true
+  compare_same_base_size_and_revision: true
+  compare_same_precision_and_quantization: true
+  validation_selects_checkpoint: true
+  test_after_checkpoint_frozen: true
+  deployment_retest_required: true
+  automatic_deployment: false
+fallback:
+  candidate_model: Qwen/Qwen3.5-0.8B
+  automatic: false
+  require_matching_new_baseline: true
+  allow_automatic_paid_compute: false

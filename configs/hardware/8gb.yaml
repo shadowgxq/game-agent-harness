@@ -1,0 +1,11 @@
+# Optional deep-merge overlay; Q6 is a comparison, not a performance claim.
+hardware:
+  profile: vram_8gb_candidate
+  gpu_name: null
+  vram_gb: 8
+  validation_status: untested
+worker:
+  profile: qwen35_2b_q6_k
+  max_images: 1
+  max_inflight: 1
+# Compare to 2B Q4 under the same scenes; do not load both simultaneously.

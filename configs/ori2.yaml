@@ -1,46 +1,86 @@
+# V3.0 design contract; Runtime/config loader is not implemented yet.
+schema_version: 3
 profile: ori2_room_a
 mode: observe
 live_input: false
+environment:
+  game_id: ori2
+  kind: single_player
+  authorization_reference: null
+  gameplay_state_source: screen_pixels
+hardware:
+  profile: vram_6gb_candidate
+  gpu_name: null
+  vram_gb: 6
+  validation_status: untested
 capture:
+  source: os_screen
+  backend: dxcam_desktop_duplication
   client_size: [1280, 720]
-  target_hz: 60
+  target_hz: 30
   perception_hz: 30
+  video_mode: false
   frame_queue_size: 1
   keyframe_hz: 2
   ring_seconds: 20
+perception:
+  backend: opencv_calibrated
+  yolo_enabled: false
 runtime:
   control_hz: 60
   rolling_window_ms: 200
   max_observation_age_ms: 100
   input_lease_ms: 150
   max_active_skills: 1
-  max_candidates: 1
+  max_pending_choices: 1
+  max_candidate_options: 8
   landing_samples: 3
   target_stable_ms: 300
   max_same_edge_failures: 2
   no_progress_skills: 3
   max_failed_reviews: 2
-  prefetch_margin_ms: 80
+  prefetch_enabled: false
+input:
+  backend: fake
 worker:
   url: http://127.0.0.1:8080/v1/chat/completions
   model: game-worker
-  profile: qwen35_2b_q6_k
+  profile: qwen35_2b_q4_k_m
   enable_thinking: false
   context_tokens: 4096
   image_size: [640, 360]
+  max_images: 1
   max_tokens: 32
   deadline_ms: 900
   max_inflight: 1
+  checkpoint_manifest: null
 manager:
   provider: fixture
-  model: gpt-6-luna
-  effort: low
-  recovery_effort: medium
+  model: null
+  model_env: MANAGER_MODEL
+  reasoning_effort: null
+  reasoning_effort_env: MANAGER_REASONING_EFFORT
   review_check_s: 30
   deadline_ms: 5000
   max_output_tokens: 1024
   max_inflight: 1
   automatic_retries: 0
+risk_guard:
+  required: true
+  manual_rearm_required: true
+  auto_resume: false
+  visible_ui_backend: reviewed_templates
+  on_unknown_modal: pause_for_review
+  on_stale_observation: pause_for_review
+  on_focus_lost: pause_for_review
+  evidence_write_async: true
+  release_failure_action: stop
+  allowed_live_environment_kinds: [single_player, sandbox]
+policy_diversity:
+  enabled: false
+  mode: deterministic
+  seed: null
+  allowed_scope: offline_or_sandbox_fake_input
 budget:
   max_session_usd: 2.00
   max_calls_rolling_hour: 120

@@ -1,0 +1,11 @@
+# Optional deep-merge overlay on configs/ori2.yaml; untested candidate.
+hardware:
+  profile: vram_6gb_candidate
+  gpu_name: null
+  vram_gb: 6
+  validation_status: untested
+worker:
+  profile: qwen35_2b_q4_k_m
+  max_images: 1
+  max_inflight: 1
+# If 2B fails, explicitly create a separate 0.8B experiment and baseline.
