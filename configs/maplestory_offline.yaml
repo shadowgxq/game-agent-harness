@@ -1,0 +1,19 @@
+# Deep-merge after ori2.yaml and at most one hardware overlay.
+# No live capture/input into the official client; offline material only.
+profile: maplestory_offline_research
+mode: replay
+live_input: false
+environment:
+  game_id: maplestory_n
+  kind: offline_recording
+  authorization_reference: null
+  gameplay_state_source: screen_pixels
+capture:
+  source: recorded_frames
+  backend: offline_video
+input:
+  backend: fake
+manager:
+  provider: fixture
+  model: null
+# Loader must reject live_input=true or a real input backend for this kind.
