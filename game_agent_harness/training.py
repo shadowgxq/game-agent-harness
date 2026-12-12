@@ -16,7 +16,7 @@ from pathlib import Path
 import platform
 import sys
 import time
-from typing import Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from game_agent_harness.config import DatasetConfig
 from game_agent_harness.dataset import (
@@ -25,6 +25,9 @@ from game_agent_harness.dataset import (
     to_vision_sft_record,
     verify_frozen_dataset_bundle,
 )
+
+if TYPE_CHECKING:
+    from game_agent_harness.context_builder import ContextBuilder
 
 
 class TrainingEnvironmentError(RuntimeError):
@@ -105,6 +108,7 @@ def load_frozen_split_sft_records(
     *,
     image_root: Optional[Path] = None,
     split_name: str,
+    context_builder: Optional[ContextBuilder] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Verify the complete frozen bundle before exporting SFT records."""
     if split_name not in ("train", "validation", "test"):
@@ -113,11 +117,15 @@ def load_frozen_split_sft_records(
     samples, splits, manifest = verify_frozen_dataset_bundle(curated_dir, image_root=image_root)
     wanted_ids = set(splits[split_name])
     records = [
-        to_vision_sft_record(s, root_dir=curated_dir)
+        to_vision_sft_record(s, root_dir=curated_dir, context_builder=context_builder)
         for s in samples
         if s.id in wanted_ids
     ]
-    return records, manifest
+    # Knowledge belongs to this export/run; never alter the frozen dataset or its manifest.
+    export_manifest = dict(manifest)
+    if context_builder is not None:
+        export_manifest["game_knowledge"] = context_builder.knowledge.summary()
+    return records, export_manifest
 
 
 def build_training_run_manifest(
@@ -126,22 +134,23 @@ def build_training_run_manifest(
     curated_dir: Path,
     image_root: Optional[Path] = None,
     mode: str = "smoke",
+    context_builder: Optional[ContextBuilder] = None,
 ) -> dict[str, Any]:
     """Build a reproducible P2 training manifest (smoke 20-50 steps or full LoRA run)."""
     if mode not in ("smoke", "full"):
         raise ValueError("mode must be 'smoke' or 'full'")
 
     train_records, ds_manifest = load_frozen_split_sft_records(
-        curated_dir, image_root=image_root, split_name="train"
+        curated_dir, image_root=image_root, split_name="train", context_builder=context_builder,
     )
     val_records, _ = load_frozen_split_sft_records(
-        curated_dir, image_root=image_root, split_name="validation"
+        curated_dir, image_root=image_root, split_name="validation", context_builder=context_builder,
     )
     env_report = check_training_environment()
     tr = dataset_cfg.raw["training"]
     smoke = dataset_cfg.raw["smoke"]
 
-    return {
+    manifest = {
         "experiment_id": dataset_cfg.experiment_id,
         "schema_version": dataset_cfg.schema_version,
         "run_mode": mode,
@@ -168,6 +177,9 @@ def build_training_run_manifest(
         "environment": env_report.to_dict(),
         "status": "ready_to_execute" if env_report.ready_for_gpu_training else "blocked_missing_gpu_or_deps",
     }
+    if context_builder is not None:
+        manifest["game_knowledge"] = context_builder.knowledge.summary()
+    return manifest
 
 
 def _freeze_vision_parameters(model: Any) -> int:
@@ -238,6 +250,7 @@ def run_lora_training(
     image_root: Optional[Path] = None,
     output_dir: Optional[Path] = None,
     mode: str = "smoke",
+    context_builder: Optional[ContextBuilder] = None,
 ) -> dict[str, Any]:
     """Execute real GPU smoke (20-50 steps) or full LoRA training with save/reload verification."""
     plan = build_training_run_manifest(
@@ -245,6 +258,7 @@ def run_lora_training(
         curated_dir=curated_dir,
         image_root=image_root,
         mode=mode,
+        context_builder=context_builder,
     )
     if not plan["environment"]["ready_for_gpu_training"]:
         missing = [k for k, ok in plan["environment"]["packages"].items() if not ok]
@@ -264,10 +278,10 @@ def run_lora_training(
     )
 
     train_records, _ = load_frozen_split_sft_records(
-        curated_dir, image_root=image_root, split_name="train"
+        curated_dir, image_root=image_root, split_name="train", context_builder=context_builder,
     )
     val_records, _ = load_frozen_split_sft_records(
-        curated_dir, image_root=image_root, split_name="validation"
+        curated_dir, image_root=image_root, split_name="validation", context_builder=context_builder,
     )
     tr = dataset_cfg.raw["training"]
     smoke = dataset_cfg.raw["smoke"]

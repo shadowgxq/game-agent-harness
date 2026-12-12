@@ -7,7 +7,7 @@ import hashlib
 import itertools
 import json
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 import time
 from urllib.parse import urlsplit
 
@@ -16,6 +16,9 @@ import httpx
 from game_agent_harness.contracts import CandidateSnapshot, Choice, Observation, Plan
 from game_agent_harness.dataset import DatasetValidationError, serialize_choice_input
 from game_agent_harness.evals import parse_choice_json
+
+if TYPE_CHECKING:
+    from game_agent_harness.context_builder import ContextBuilder
 
 
 class WorkerError(RuntimeError):
@@ -59,6 +62,7 @@ def serialize_runtime_choice_prompt(
     plan: Plan,
     observation: Observation,
     snapshot: CandidateSnapshot,
+    context_builder: Optional[ContextBuilder] = None,
 ) -> str:
     """Serialize Goal + State + CandidateSnapshot matching skill_choice_v1 prompt format."""
     try:
@@ -66,6 +70,7 @@ def serialize_runtime_choice_prompt(
             goal=plan.goal, candidate_set_id=snapshot.candidate_set_id,
             candidates=snapshot.options, scene_id=observation.scene_id,
             unknown_fields=observation.unknown_fields, visible_state=observation.player_state,
+            context_builder=context_builder,
         )
     except DatasetValidationError as exc:
         raise WorkerError("Invalid pre-decision prompt fields") from exc
@@ -104,6 +109,7 @@ class LlamaCppWorkerClient:
         deadline_ms: int = 900,
         transport: Optional[WorkerTransport] = None,
         expected_frame_hashes: Optional[Mapping[str, str]] = None,
+        context_builder: Optional[ContextBuilder] = None,
     ) -> None:
         endpoint = urlsplit(url)
         if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "::1"}
@@ -116,6 +122,7 @@ class LlamaCppWorkerClient:
         self._model = model
         self._frame_root = frame_root
         self._expected_frame_hashes = None if expected_frame_hashes is None else dict(expected_frame_hashes)
+        self._context_builder = context_builder
         self._enable_thinking = bool(enable_thinking)
         self._max_tokens = int(max_tokens)
         self._deadline_ms = int(deadline_ms)
@@ -152,7 +159,14 @@ class LlamaCppWorkerClient:
             plan=plan,
             observation=observation,
             snapshot=snapshot,
+            context_builder=self._context_builder,
         )
+        audit_context = {}
+        if self._context_builder is not None:
+            audit_context["game_knowledge"] = self._context_builder.build(
+                "worker", scene_id=observation.scene_id,
+                candidate_skills=tuple(value for option in snapshot.options for value in (option.id, option.skill)),
+            ).metadata()
         if image_bytes is None:
             frame_path = self._resolve_frame_path(observation.frame_ref)
             try:
@@ -202,6 +216,7 @@ class LlamaCppWorkerClient:
                     "mono_ms": now_mono_ms,
                     "candidate_set_id": snapshot.candidate_set_id,
                     "status": "invalid_json",
+                    **audit_context,
                 }
             )
             raise WorkerError("Worker output was not valid choice JSON")
@@ -212,6 +227,7 @@ class LlamaCppWorkerClient:
                     "mono_ms": now_mono_ms,
                     "candidate_set_id": snapshot.candidate_set_id,
                     "status": "choice_out_of_snapshot",
+                    **audit_context,
                 }
             )
             raise WorkerError("Worker choice is not in snapshot")
@@ -223,6 +239,7 @@ class LlamaCppWorkerClient:
                 "guard_epoch": snapshot.guard_epoch,
                 "status": "ok",
                 "choice": chosen_id,
+                **audit_context,
             }
         )
         return Choice(

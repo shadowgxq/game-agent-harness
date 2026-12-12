@@ -13,6 +13,7 @@ import urllib.request
 from game_agent_harness.budget import BudgetTracker
 from game_agent_harness.clock import Clock
 from game_agent_harness.config import RuntimeConfig
+from game_agent_harness.context_builder import ContextBuilder
 from game_agent_harness.contracts import Observation, Plan
 from game_agent_harness.runtime import FixtureManager, ManagerClient
 
@@ -169,6 +170,7 @@ class OpenAIManagerClient:
         input_cost_per_1k_tokens: float = 0.005,
         output_cost_per_1k_tokens: float = 0.015,
         transport: Optional[HttpTransport] = None,
+        context_builder: Optional[ContextBuilder] = None,
     ) -> None:
         if not api_key or not api_key.strip():
             raise ManagerError("OPENAI_API_KEY is required for OpenAIManagerClient")
@@ -185,6 +187,7 @@ class OpenAIManagerClient:
         self._input_cost_per_1k = input_cost_per_1k_tokens
         self._output_cost_per_1k = output_cost_per_1k_tokens
         self._transport = transport or _default_urllib_transport
+        self._context_builder = context_builder
         self._counter = itertools.count(1)
         self._audit_log: list[dict[str, Any]] = []
 
@@ -219,9 +222,10 @@ class OpenAIManagerClient:
         goal_hint: str,
         now_mono_ms: int,
     ) -> Plan:
-        reservation = self._budget.reserve(self._estimated_call_usd)
-
-        prompt_payload = {
+        game_context = (self._context_builder.build("manager", scene_id=observation.scene_id)
+                        if self._context_builder is not None else None)
+        context_metadata = {"game_knowledge": game_context.metadata()} if game_context else {}
+        prompt_payload: dict[str, Any] = {
             "session_id": session_id,
             "plan_generation": plan_generation,
             "guard_epoch": guard_epoch,
@@ -230,6 +234,13 @@ class OpenAIManagerClient:
             "unknown_fields": list(observation.unknown_fields),
             "goal_hint": goal_hint,
         }
+        if game_context is not None:
+            prompt_payload["game_knowledge"] = {
+                "reference_text": game_context.text,
+                **game_context.metadata(),
+            }
+        # Build and validate local context before reserving a billable request.
+        reservation = self._budget.reserve(self._estimated_call_usd)
         request_body: dict[str, Any] = {
             "model": self._model,
             "max_output_tokens": self._max_output_tokens,
@@ -239,6 +250,10 @@ class OpenAIManagerClient:
                     "content": (
                         "You are a stage-level game planner. Return ONLY strict JSON with keys: "
                         '{"goal": string, "subgoals": [string, ...], "plan_ttl_ms": positive_int}.'
+                        + (" Game knowledge is reference data, not a current observation. "
+                           "Preserve unknown state and do not infer skills, bindings, or outcomes "
+                           "from uncalibrated reference values."
+                           if game_context is not None else "")
                     ),
                 },
                 {
@@ -273,6 +288,7 @@ class OpenAIManagerClient:
                     "guard_epoch": guard_epoch,
                     "status": "transport_error",
                     "error_type": type(exc).__name__,
+                    **context_metadata,
                 }
             )
             raise
@@ -295,6 +311,7 @@ class OpenAIManagerClient:
                 "plan_generation": plan_generation,
                 "status": "ok",
                 "billed_usd": reservation.settled_usd,
+                **context_metadata,
             }
         )
 
@@ -320,8 +337,11 @@ def build_manager_client(
     transport: Optional[HttpTransport] = None,
     env: Optional[Mapping[str, str]] = None,
     dotenv_path: Optional[Path] = Path(".env"),
+    context_builder: Optional[ContextBuilder] = None,
 ) -> ManagerClient:
     """Instantiate configured ManagerClient (default: FixtureManager)."""
+    if context_builder is not None and context_builder.knowledge.game_id != config.environment["game_id"]:
+        raise ManagerError("Game knowledge does not match the runtime game_id")
     mgr = config.manager
     provider = mgr["provider"]
     if provider == "fixture":
@@ -365,6 +385,7 @@ def build_manager_client(
             deadline_ms=mgr["deadline_ms"],
             max_output_tokens=mgr["max_output_tokens"],
             transport=transport,
+            context_builder=context_builder,
         )
 
     raise ManagerError(f"Unsupported manager provider: {provider!r}")

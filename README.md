@@ -4,6 +4,8 @@
 
 **当前版本：V3.0 本机运行与离线验证版。** 已实现数据导入/人工审核工作流、冻结与评估、只读 DXGI 采集检查、FakeInput 运行和 RiskGuard。本机 RTX 4060 Ti 已跑通未训练的本地视觉 Worker；尚无人工审核的 500 条真实游戏数据、正式基线、训练权重或真实输入验证。
 
+**新增：最小游戏知识包。** 已接入一个角色、一个场景的 Markdown / YAML 规则资料、Manager / Worker 上下文和训练/评估共用格式。实际职业、地图、键位、技能参数仍待校准；知识加载成功不代表已经实现刷图。见 [知识包使用与配置](docs/GAME_KNOWLEDGE.md)。
+
 ## V3.0 的第一项学习交付
 
 **同一游戏的小任务 → 500 条人工审核的技能选择样本 → 未训练基线 → 一次 LoRA 实验 → 独立对照报告。**
@@ -20,6 +22,7 @@
 | 文件 | 用途 |
 |---|---|
 | [V3.0 实施规格](docs/GAME_AGENT_V3.md) | 当前设计基线、架构、配置和边界 |
+| [最小游戏知识包](docs/GAME_KNOWLEDGE.md) | 五篇冒险岛 N 手册、配置、上下文预览与模型接线 |
 | [一步步执行流程](docs/EXECUTION_WORKFLOW.md) | 从环境探测到数据、训练、受控运行的顺序 |
 | [500 条数据与训练](docs/DATASET_500.md) | 采集、标签、分割、LoRA 与部署复验规格 |
 | [采集与训练实操手册](docs/COLLECT_AND_TRAIN_GUIDE.md) | 从录屏/截图到 CSV 审核、冻结、基线评估与 LoRA 训练的完整命令行步骤 |
@@ -37,6 +40,17 @@
 游戏状态只能来自操作系统提供的可见画面。禁止读取或修改目标游戏进程内存、进程注入、游戏 Hook、封包拦截/修改、客户端修改及反作弊绕过。项目自身的图像缓冲、模型显存、运行状态和假输入测试不属于游戏内存读取。
 
 真实输入仅用于明确许可的单人或自建测试环境。冒险岛 N 在本版只作为合法取得的离线画面研究配置，不接正式服自动输入。RiskGuard 收到已配置检测器报告的可见警告、验证、未知模态提示或运行故障时停止并交还人工；不能保证识别未配置画面，也不预测服务端封号。
+
+## 检查游戏知识（不调用模型）
+
+在仓库根目录使用已安装项目依赖的 Python：
+
+```powershell
+python -m game_agent_harness knowledge validate --game-profile games/maplestory_n/profile.yaml
+python -m game_agent_harness knowledge preview --game-profile games/maplestory_n/profile.yaml --role manager --scene-id maplestory_n_generic
+```
+
+初始配置应显示 `calibration_status=incomplete`。按 [profile](games/maplestory_n/profile.yaml) 的缺项填写实际角色、地图和键位；后续给 `run`、`live-observe`、`eval run-worker`、`dataset export-sft` 或训练命令显式传入 `--game-profile`。详细命令及知识与候选配置的区别见 [使用说明](docs/GAME_KNOWLEDGE.md)。
 
 ## 在 Windows 上运行（不训练，不发送真实输入）
 
