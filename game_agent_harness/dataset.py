@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import random
 import shutil
 import struct
-from typing import Any, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 import zlib
 
 from game_agent_harness.contracts import (
@@ -21,6 +21,9 @@ from game_agent_harness.contracts import (
     SkillChoiceSample,
     validate_observable_payload,
 )
+
+if TYPE_CHECKING:
+    from game_agent_harness.context_builder import ContextBuilder
 
 
 class DatasetValidationError(ValueError):
@@ -634,8 +637,9 @@ def serialize_choice_input(
     *, goal: str, candidate_set_id: str, candidates: Sequence[CandidateOption],
     scene_id: Optional[str] = None, unknown_fields: Sequence[str] = (),
     visible_state: Optional[Mapping[str, Any]] = None,
+    context_builder: Optional[ContextBuilder] = None,
 ) -> str:
-    """Canonical observable-only text shared by runtime, offline evaluation and SFT."""
+    """Canonical pre-decision input, with optional separately labelled static knowledge."""
     if (not isinstance(goal, str) or not goal.strip() or not candidates
             or not isinstance(candidate_set_id, str) or not candidate_set_id.strip()):
         raise DatasetValidationError("Prompt requires a goal, candidate-set ID and candidates")
@@ -663,30 +667,48 @@ def serialize_choice_input(
         seen_ids.add(option.id)
         _validate_input_payload(option.args, "candidate args")
         lines.append(f"- {option.id} | skill={option.skill} | args={_json_text(option.args)} | {option.description}")
+    if context_builder is not None:
+        context = context_builder.build(
+            "worker", scene_id=scene_id,
+            candidate_skills=tuple(value for option in candidates for value in (option.id, option.skill)),
+        )
+        lines[:0] = ["GameKnowledge (static reference, not current visual state):", context.text,
+                     "EndGameKnowledge"]
     lines.append('Respond with strict JSON only: {"choice":"<candidate_id>"}')
     return "\n".join(lines)
 
 
-def serialize_skill_choice_prompt(sample: SkillChoiceSample) -> str:
+def serialize_skill_choice_prompt(
+    sample: SkillChoiceSample, *, context_builder: Optional[ContextBuilder] = None,
+) -> str:
     _validate_sample(sample)
     return serialize_choice_input(goal=sample.goal, candidate_set_id=sample.candidate_set_id,
                                   candidates=sample.candidates, scene_id=sample.scene_id,
-                                  unknown_fields=sample.unknown_fields, visible_state=sample.visible_state)
+                                  unknown_fields=sample.unknown_fields, visible_state=sample.visible_state,
+                                  context_builder=context_builder)
 
 
-def to_vision_sft_record(sample: SkillChoiceSample, *, root_dir: Path) -> dict[str, Any]:
+def to_vision_sft_record(
+    sample: SkillChoiceSample, *, root_dir: Path, context_builder: Optional[ContextBuilder] = None,
+) -> dict[str, Any]:
     """Return a lazy image-path record; the training collator must decode its image."""
     _validate_sample(sample)
     if sample.review_status != ReviewStatus.APPROVED or sample.label_source != LabelSource.HUMAN_REVIEW:
         raise DatasetValidationError("SFT export requires approved human-reviewed labels")
     img_path = resolve_dataset_path(root_dir, sample.frame_ref)
     verify_image_file(img_path)
-    return {
+    record = {
         "id": sample.id, "session_id": sample.session_id, "image_path": str(img_path),
         "messages": [
             {"role": "user", "content": [{"type": "image"},
-                {"type": "text", "text": serialize_skill_choice_prompt(sample)}]},
+                {"type": "text", "text": serialize_skill_choice_prompt(sample, context_builder=context_builder)}]},
             {"role": "assistant", "content": [{"type": "text", "text": json.dumps(
                 {"choice": sample.choice}, ensure_ascii=False, separators=(",", ":"))}]},
         ],
     }
+    if context_builder is not None:
+        record["game_knowledge"] = context_builder.build(
+            "worker", scene_id=sample.scene_id,
+            candidate_skills=tuple(value for option in sample.candidates for value in (option.id, option.skill)),
+        ).metadata()
+    return record

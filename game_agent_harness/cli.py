@@ -2,6 +2,7 @@
 
 Commands:
   doctor            Validate configs, pure-vision constraints, and local environment
+  knowledge         Validate or preview a local game knowledge package (no model calls)
   dataset           Validate, deduplicate, group-split, freeze, or export SFT records
   eval              Run offline evaluation and generate Markdown report
   train             Check training environment or build reproducible P2 manifest
@@ -24,6 +25,7 @@ from typing import Any, Optional, Sequence
 from game_agent_harness.capture import CaptureError, OfflineFrameEntry, OfflineFrameSource, WindowsDesktopCaptureSource
 from game_agent_harness.clock import FakeClock, SystemClock
 from game_agent_harness.config import load_dataset_config, load_runtime_config
+from game_agent_harness.context_builder import ContextBuilder
 from game_agent_harness.contracts import CandidateOption, CandidateSnapshot, GuardState, Observation, Plan
 from game_agent_harness.dataset import (
     deduplicate_samples,
@@ -62,6 +64,7 @@ from game_agent_harness.input_variation import (
     generate_mouse_trajectory,
 )
 from game_agent_harness.logging_store import JsonlEventLogger
+from game_agent_harness.knowledge import load_game_knowledge
 from game_agent_harness.manager import build_manager_client
 from game_agent_harness.perception import (
     OpenCVTemplateLocator,
@@ -80,6 +83,46 @@ from game_agent_harness.training import (
 from game_agent_harness.worker import LlamaCppWorkerClient, WorkerDeadlineError, WorkerError
 
 
+def _load_context_builder(
+    args: argparse.Namespace, *, expected_game_id: Optional[str] = None,
+) -> Optional[ContextBuilder]:
+    profile = getattr(args, "game_profile", None)
+    expected_hash = getattr(args, "knowledge_sha256", None)
+    if not profile:
+        if expected_hash:
+            raise ValueError("--knowledge-sha256 requires --game-profile")
+        return None
+    knowledge = load_game_knowledge(profile, expected_game_id=expected_game_id)
+    if expected_hash and expected_hash != knowledge.content_sha256:
+        raise ValueError("Game knowledge SHA256 mismatch; use the same package for the comparison")
+    return ContextBuilder(knowledge)
+
+
+def _cmd_knowledge_validate(args: argparse.Namespace) -> int:
+    builder = _load_context_builder(args)
+    assert builder is not None
+    # Validate the complete configured capability set, not just an empty Worker view.
+    capabilities = tuple(builder.knowledge.keybindings) + tuple(skill["id"] for skill in builder.knowledge.skills)
+    previews = {
+        role: builder.build(role, scene_id=builder.knowledge.scene["scene_id"],
+                            candidate_skills=capabilities).metadata()
+        for role in ("manager", "worker")
+    }
+    print(json.dumps({"status": "ok", **builder.knowledge.summary(), "contexts": previews},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_knowledge_preview(args: argparse.Namespace) -> int:
+    builder = _load_context_builder(args)
+    assert builder is not None
+    context = builder.build(args.role, scene_id=args.scene_id,
+                            candidate_skills=tuple(args.candidate_skill or ()))
+    print(json.dumps({"metadata": context.metadata(), "text": context.text},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     rt_cfg = load_runtime_config(
         args.config,
@@ -87,6 +130,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         game_overlay_path=args.game_overlay,
     )
     ds_cfg = load_dataset_config(args.dataset_config) if args.dataset_config else None
+    context_builder = _load_context_builder(args, expected_game_id=rt_cfg.environment["game_id"])
     train_env = check_training_environment()
 
     report: dict[str, Any] = {
@@ -111,6 +155,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         ),
         "training_environment": train_env.to_dict(),
     }
+    if context_builder is not None:
+        report["game_knowledge"] = context_builder.knowledge.summary()
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
@@ -178,6 +224,7 @@ def _cmd_live_observe(args: argparse.Namespace) -> int:
         raise ValueError("live-observe permits only FakeInput. Real input is never sent by this command")
     if cfg.manager["provider"] != "fixture" and not args.allow_cloud_manager:
         raise ValueError("Cloud Manager is disabled unless explicitly allowed")
+    context_builder = _load_context_builder(args, expected_game_id=cfg.environment["game_id"])
     if args.ticks < 1 or args.interval_ms < 40 or args.duration_s <= 0 or args.capture_hz < 1:
         raise ValueError("ticks/duration/capture rate must be positive and interval must be >= 40ms")
     enable_per_monitor_dpi_awareness()
@@ -197,11 +244,12 @@ def _cmd_live_observe(args: argparse.Namespace) -> int:
     clock = SystemClock()
     fake_input = FakeInputService(clock, lease_duration_ms=cfg.runtime["input_lease_ms"])
     guard = RiskGuard(clock, fake_input, max_observation_age_ms=cfg.runtime["max_observation_age_ms"])
-    manager = build_manager_client(cfg, clock)
+    manager = build_manager_client(cfg, clock, context_builder=context_builder)
     worker = LlamaCppWorkerClient(
         url=args.worker_url or cfg.worker["url"], model=args.worker_model or cfg.worker["model"],
         enable_thinking=cfg.worker["enable_thinking"], max_tokens=cfg.worker["max_tokens"],
         deadline_ms=cfg.worker["deadline_ms"],
+        context_builder=context_builder,
     )
     runtime = AgentRuntime(cfg, clock, guard, fake_input, manager=manager, worker=worker,
                            session_id=args.session_id)
@@ -291,6 +339,7 @@ def _cmd_live_observe(args: argparse.Namespace) -> int:
         "worker_audit": list(worker.audit_log), "rejections": [r.reason for r in runtime.rejections],
         "skill_results": len(runtime.results), "scene_id": scene.scene_id if scene else None,
         "scene_calibration_loaded": scene is not None,
+        "game_knowledge": context_builder.knowledge.summary() if context_builder else None,
     }, ensure_ascii=False, indent=2))
     return 0 if frame_count else 1
 
@@ -392,17 +441,31 @@ def _outside_frozen_bundle(output: Path, bundle: Path) -> Path:
 def _cmd_dataset_export_sft(args: argparse.Namespace) -> int:
     curated = Path(args.curated_dir)
     out = _outside_frozen_bundle(Path(args.output), curated)
-    records, _ = load_frozen_split_sft_records(
+    context_builder = _load_context_builder(args)
+    metadata_path = None
+    if context_builder is not None:
+        metadata_path = _outside_frozen_bundle(out.with_name(out.name + ".manifest.json"), curated)
+        if metadata_path == out:
+            raise ValueError("SFT data and export manifest require distinct destinations")
+    records, manifest = load_frozen_split_sft_records(
         curated,
         image_root=Path(args.image_root) if args.image_root else None,
         split_name=args.split,
+        context_builder=context_builder,
     )
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
         "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
         encoding="utf-8",
     )
-    print(json.dumps({"exported": len(records), "split": args.split, "output": str(out)}, indent=2))
+    export_report: dict[str, Any] = {"exported": len(records), "split": args.split, "output": str(out)}
+    if context_builder is not None:
+        export_report["game_knowledge"] = manifest["game_knowledge"]
+        export_report["dataset_manifest_sha256"] = sha256_file(curated / "manifest.json")
+        assert metadata_path is not None
+        metadata_path.write_text(json.dumps(export_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        export_report["export_manifest"] = str(metadata_path)
+    print(json.dumps(export_report, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -439,6 +502,7 @@ def _cmd_eval_offline(args: argparse.Namespace) -> int:
 
 def _cmd_eval_run_worker(args: argparse.Namespace) -> int:
     curated = Path(args.curated_dir)
+    context_builder = _load_context_builder(args)
     image_root = Path(args.image_root) if args.image_root else curated
     report_path = _outside_frozen_bundle(Path(args.output), curated) if args.output else None
     predictions_path = _outside_frozen_bundle(Path(args.save_predictions), curated) if args.save_predictions else None
@@ -470,6 +534,7 @@ def _cmd_eval_run_worker(args: argparse.Namespace) -> int:
         max_tokens=32,
         deadline_ms=args.deadline_ms,
         expected_frame_hashes=manifest["hashes"]["images"],
+        context_builder=context_builder,
     )
     manifest_hash = sha256_file(curated / "manifest.json")
     if args.manifest_sha256 and manifest_hash != args.manifest_sha256:
@@ -529,6 +594,7 @@ def _cmd_eval_run_worker(args: argparse.Namespace) -> int:
                         "latency_ms": round(p.latency_ms, 2),
                         "timed_out": p.timed_out,
                         "expired": p.expired,
+                        **({"game_knowledge": context_builder.knowledge.summary()} if context_builder else {}),
                     },
                     ensure_ascii=False,
                 )
@@ -550,6 +616,11 @@ def _cmd_eval_run_worker(args: argparse.Namespace) -> int:
     md += (f"\n- 冻结清单 SHA-256：`{manifest_hash}`\n"
            f"- 来源状态：`{manifest['provenance_status']}`\n"
            f"- Worker 限时：`{args.deadline_ms}` ms\n")
+    if context_builder is not None:
+        knowledge = context_builder.knowledge
+        md += (f"- 游戏知识：`{knowledge.game_id}` / `{knowledge.version}`\n"
+               f"- 知识包 SHA-256：`{knowledge.content_sha256}`\n"
+               f"- 待校准字段数：{len(knowledge.unresolved_fields)}（不代表已通过真实游戏验收）\n")
     if report_path:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(md, encoding="utf-8")
@@ -569,6 +640,7 @@ def _cmd_train_plan(args: argparse.Namespace) -> int:
         curated_dir=Path(args.curated_dir),
         image_root=Path(args.image_root) if args.image_root else None,
         mode=args.mode,
+        context_builder=_load_context_builder(args),
     )
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     return 0
@@ -582,6 +654,7 @@ def _cmd_train_execute(args: argparse.Namespace) -> int:
         image_root=Path(args.image_root) if args.image_root else None,
         output_dir=Path(args.output_dir) if args.output_dir else None,
         mode=args.mode,
+        context_builder=_load_context_builder(args),
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -701,6 +774,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise ValueError("run only supports FakeInput; live input is not available through this command")
     if cfg.manager["provider"] != "fixture" and not args.allow_cloud_manager:
         raise ValueError("Cloud Manager is disabled unless explicitly allowed")
+    context_builder = _load_context_builder(args, expected_game_id=cfg.environment["game_id"])
     if args.ticks < 1:
         raise ValueError("--ticks must be positive")
     if args.worker == "llama-cpp" and not args.frame_index:
@@ -718,7 +792,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         frame_source = _load_replay_source(index_path, frame_root, origin_mono_ms=clock.now_mono_ms(), limit=args.ticks + 1)
     fake_input = FakeInputService(clock, lease_duration_ms=cfg.runtime["input_lease_ms"])
     guard = RiskGuard(clock, fake_input, max_observation_age_ms=cfg.runtime["max_observation_age_ms"])
-    manager = build_manager_client(cfg, clock)
+    manager = build_manager_client(cfg, clock, context_builder=context_builder)
 
     worker: WorkerClient
     if args.worker == "llama-cpp":
@@ -729,6 +803,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             enable_thinking=cfg.worker["enable_thinking"],
             max_tokens=cfg.worker["max_tokens"],
             deadline_ms=cfg.worker["deadline_ms"],
+            context_builder=context_builder,
         )
     else:
         worker = RuleWorker()
@@ -858,12 +933,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     result.evidence.get("game_outcome_confirmed") is True for result in results
                 ),
                 "held_controls_after_stop": list(fake_input.held_controls.keys()),
+                "game_knowledge": context_builder.knowledge.summary() if context_builder else None,
             },
             ensure_ascii=False,
             indent=2,
         )
     )
     return 0
+
+
+def _add_game_profile_options(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
+    parser.add_argument("--game-profile", required=required, default=None,
+                        help="Local game knowledge profile.yaml (opt-in; never enables input)")
+    parser.add_argument("--knowledge-sha256", default=None,
+                        help="Pin the knowledge hash recorded for a reproducible comparison")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -875,7 +958,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--hardware-overlay", default=None)
     p_doc.add_argument("--game-overlay", default=None)
     p_doc.add_argument("--dataset-config", default="configs/dataset_500.yaml")
+    _add_game_profile_options(p_doc)
     p_doc.set_defaults(func=_cmd_doctor)
+
+    p_knowledge = sub.add_parser("knowledge", help="Validate and preview local game knowledge without a model")
+    knowledge_sub = p_knowledge.add_subparsers(dest="knowledge_cmd", required=True)
+    p_kn_validate = knowledge_sub.add_parser("validate", help="Check schema, references, budgets and calibration gaps")
+    _add_game_profile_options(p_kn_validate, required=True)
+    p_kn_validate.set_defaults(func=_cmd_knowledge_validate)
+    p_kn_preview = knowledge_sub.add_parser("preview", help="Show the exact reference context sent to a role")
+    _add_game_profile_options(p_kn_preview, required=True)
+    p_kn_preview.add_argument("--role", choices=("manager", "worker"), default="manager")
+    p_kn_preview.add_argument("--scene-id", default=None, help="Observed scene ID; unknown when omitted")
+    p_kn_preview.add_argument("--candidate-skill", action="append", default=[],
+                              help="Candidate action ID or skill; repeat for each relevant candidate")
+    p_kn_preview.set_defaults(func=_cmd_knowledge_preview)
 
     p_capture = sub.add_parser("capture-check", help="Check a DXGI desktop crop in memory (no input or uploads)")
     p_capture.add_argument("--region", nargs=4, type=int, required=True, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
@@ -903,6 +1000,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--interval-ms", type=int, default=250)
     p_live.add_argument("--capture-hz", type=int, default=10)
     p_live.add_argument("--log-file", default=None)
+    _add_game_profile_options(p_live)
     p_live.set_defaults(func=_cmd_live_observe)
 
     p_ds = sub.add_parser("dataset", help="skill_choice_v1 dataset tools")
@@ -961,6 +1059,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds_sft.add_argument("--image-root", help="Optional byte-identical external image mirror")
     p_ds_sft.add_argument("--split", choices=("train", "validation", "test"), default="train")
     p_ds_sft.add_argument("--output", required=True)
+    _add_game_profile_options(p_ds_sft)
     p_ds_sft.set_defaults(func=_cmd_dataset_export_sft)
 
     p_eval = sub.add_parser("eval", help="Offline evaluation and report generation")
@@ -987,6 +1086,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev_wk.add_argument("--model-label", default="qwen_baseline")
     p_ev_wk.add_argument("--save-predictions", default=None)
     p_ev_wk.add_argument("--output", default=None)
+    _add_game_profile_options(p_ev_wk)
     p_ev_wk.set_defaults(func=_cmd_eval_run_worker)
 
     p_tr = sub.add_parser("train", help="P2 training environment check, manifest planning, and GPU LoRA")
@@ -999,6 +1099,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_plan.add_argument("--curated-dir", required=True)
     p_tr_plan.add_argument("--image-root", help="Optional byte-identical external image mirror")
     p_tr_plan.add_argument("--mode", choices=("smoke", "full"), default="smoke")
+    _add_game_profile_options(p_tr_plan)
     p_tr_plan.set_defaults(func=_cmd_train_plan)
 
     p_tr_smoke = tr_sub.add_parser("smoke", help="Run 20-50 step GPU LoRA smoke probe (requires CUDA)")
@@ -1006,6 +1107,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_smoke.add_argument("--curated-dir", required=True)
     p_tr_smoke.add_argument("--image-root", help="Optional byte-identical external image mirror")
     p_tr_smoke.add_argument("--output-dir", default=None)
+    _add_game_profile_options(p_tr_smoke)
     p_tr_smoke.set_defaults(func=_cmd_train_execute, mode="smoke")
 
     p_tr_run = tr_sub.add_parser("run", help="Run full GPU LoRA training from clean base (requires CUDA)")
@@ -1013,6 +1115,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_run.add_argument("--curated-dir", required=True)
     p_tr_run.add_argument("--image-root", help="Optional byte-identical external image mirror")
     p_tr_run.add_argument("--output-dir", default=None)
+    _add_game_profile_options(p_tr_run)
     p_tr_run.set_defaults(func=_cmd_train_execute, mode="full")
 
     p_sim = sub.add_parser("sim", help="Offline FakeInput simulations")
@@ -1037,6 +1140,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ticks", type=int, default=4)
     p_run.add_argument("--fake-clock", action=argparse.BooleanOptionalAction, default=True)
     p_run.add_argument("--log-file", default=None)
+    _add_game_profile_options(p_run)
     p_run.set_defaults(func=_cmd_run)
 
     return parser

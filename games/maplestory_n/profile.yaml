@@ -1,0 +1,88 @@
+# One character, one scene; null values require evidence from the user's setup.
+# This package describes knowledge, not executable inputs or detector calibration.
+schema_version: game_knowledge_v1
+game_id: maplestory_n
+version: "0.1.0"
+language: zh-CN
+
+character:
+  class_name: null
+  level: null
+scene:
+  scene_id: maplestory_n_generic
+  map_name: null
+  monster_names: null
+keybindings:
+  move_left: null
+  move_right: null
+  jump: null
+  basic_attack: null
+  primary_skill: null
+skills:
+  - id: basic_attack
+    display_name: null
+    kind: active
+    keybinding: basic_attack
+    unlocked: null
+    cooldown_ms: null
+    mp_cost: null
+    range_note: null
+  - id: primary_skill
+    display_name: null
+    kind: active
+    keybinding: primary_skill
+    unlocked: null
+    cooldown_ms: null
+    mp_cost: null
+    range_note: null
+
+documents:
+  - id: world
+    path: WORLD.md
+    roles: [manager]
+    scene_id: null
+    source_ids: [controls, ui, skills]
+  - id: controls
+    path: CONTROLS.md
+    roles: [manager]
+    scene_id: null
+    source_ids: [controls]
+  - id: ui
+    path: UI_GUIDE.md
+    roles: [manager]
+    scene_id: null
+    source_ids: [ui, skills]
+  - id: character
+    path: CHARACTER.md
+    roles: [manager]
+    scene_id: null
+    source_ids: [skills]
+  - id: scene
+    path: SCENE.md
+    roles: [manager]
+    scene_id: maplestory_n_generic
+    source_ids: [controls, ui]
+
+sources:
+  - id: controls
+    title: Controls and Key Settings
+    url: https://docs.maplestoryn.io/msn-101/beginners-guide/get-started/controls-and-key-settings
+    checked_on: "2026-12-12"
+  - id: ui
+    title: User Interface
+    url: https://docs.maplestoryn.io/msn-101/beginners-guide/get-started/user-interface
+    checked_on: "2026-12-12"
+  - id: skills
+    title: Skill Basics
+    url: https://docs.maplestoryn.io/msn-101/beginners-guide/character-progression/skill-basics
+    checked_on: "2026-12-12"
+
+worker_rules:
+  - 先确认画面中的角色、怪物、相对位置和状态，再比较当前候选；不把未知位置补成默认位置。
+  - 主动技能须有已解锁、已绑定和当前可用的依据；文档中的冷却时长不代表当前已冷却。
+  - 被动技能无需按键。键位可由用户改动，不能将示例按键当作真实绑定。
+  - 血蓝、攻击范围、平台可达性或未知界面不明确时，在本轮候选内选择等待或请求复查。
+  - 保持一张地图内的基础移动和攻击目标；不自行扩展到换图、任务、装备、Boss、交易或钱包操作。
+budgets:
+  manager_chars: 12000
+  worker_chars: 2600

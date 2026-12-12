@@ -34,6 +34,10 @@ checkpoints/
 reports/
 frames/
 screenshots/
+# Keep the reference checklist, never raw game screenshots.
+!games/maplestory_n/screenshots/
+games/maplestory_n/screenshots/*
+!games/maplestory_n/screenshots/README.md
 *.gguf
 *.safetensors
 *.mp4
