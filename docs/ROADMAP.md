@@ -1,6 +1,10 @@
 # V3.0 开发路线与实际状态
 
-**实施状态：Windows 11 实机已通过只读 DXGI 截屏和本地 Qwen 视觉自检；数据、回放与输入安全在合成夹具上验证。** 见 [Windows 验收与复现](WINDOWS_LOCAL_RUNBOOK.md)。未经人工标定的真实任务、500 条真实素材与正式基线、真实 OS 输入、付费 Manager、LoRA 均未验收；以下按阶段拆分已实现能力与外部验收条件。执行与验收见 [流程](EXECUTION_WORKFLOW.md) 和 [需求](REQUIREMENTS.md)。
+**实施状态：Windows 11 实机已通过只读 DXGI 截屏和本地 Qwen 视觉自检；数据、回放与输入安全在合成夹具上验证。** 见 [Windows 验收与复现](WINDOWS_LOCAL_RUNBOOK.md)。未经人工标定的真实任务、500 条真实素材与正式基线、真实 OS 输入、付费 Manager、LoRA 均未验收；以下按阶段拆分已实现能力与外部验收条件。各阶段的操作步骤见[执行流程](EXECUTION_WORKFLOW.md)。
+
+## V3.0 方案更新
+
+2026-12-12 开发约束仅保留禁止读取或修改目标游戏进程内存这一条。删除了独立的需求验收和异常接管文档，更新了相关链接和测试说明。运行逻辑与配置未变。
 
 ## 知识层增量 — 一个角色、一张地图
 
@@ -64,7 +68,7 @@
 
 - [ ] 在fixture不足的场景接真实provider/model，核查权限、图片和结构化输出。（`game_agent_harness/manager.py` 可插拔 OpenAI 客户端已实现并通过桩传输测试；真实云端 API 待配置 `.env` 后实测）
 - [ ] 按模型支持情况设置reasoning；用同任务测延迟、有效率与费用。（按环境变量可选发送 `reasoning` 已实现；真实延迟与费用未测）
-- [x] 处理计划更新、调用预算、超时与迟到结果；Guard拥有最终否决权。（`budget.py` FR-10 预算预留/超时不免费、`manager.py`、`test_manager_and_e2e.py` 通过）
+- [x] 处理计划更新、调用预算、超时与迟到结果；Guard拥有最终否决权。（`budget.py` 预算预留/超时不免费、`manager.py`、`test_manager_and_e2e.py` 通过）
 
 退出：真实云端报告与fixture分开；选定模型有实际依据，不绑定某个系列名或旧费率。
 
@@ -81,8 +85,8 @@
 
 ## 本次提交已经交付的材料
 
-- V3.0主规格、500条规范、风险检测与逐步执行流程。
-- 同步README、AGENTS、需求、路线、评估模板和配置契约。
+- V3.0主规格、500条规范与逐步执行流程。
+- 同步 README、路线、评估模板和配置契约。
 - 原V2保留并标为历史版本；原只读探针继续存在。
 - 可复现的鼠标轨迹与键盘间隔 FakeInput 模拟，默认不启用变化。
 - Windows 运行依赖版本锁、实机验证步骤与本地视觉自检；见 [Windows 验收](WINDOWS_LOCAL_RUNBOOK.md)。

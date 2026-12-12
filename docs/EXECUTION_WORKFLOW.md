@@ -19,7 +19,7 @@
 | 9 | 在许可环境人工启动短测试 | 状态反馈执行、结果验证、人工接管 | 实际任务报告，不与录像结果混淆 |
 | 10 | 再决定是否需要云端或视觉增强 | 可插拔 Manager；可选 YOLO/SAM 2 | 收益与成本对照 |
 
-详细数据规范见 [DATASET_500.md](DATASET_500.md)，停止机制见 [RISK_GUARD.md](RISK_GUARD.md)。
+详细数据规范见 [DATASET_500.md](DATASET_500.md)，停止机制见 [RiskGuard 实现](../game_agent_harness/risk_guard.py)。
 
 ## 1. 确定范围并测硬件（P0）
 

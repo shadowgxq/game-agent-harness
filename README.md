@@ -26,11 +26,8 @@
 | [一步步执行流程](docs/EXECUTION_WORKFLOW.md) | 从环境探测到数据、训练、受控运行的顺序 |
 | [500 条数据与训练](docs/DATASET_500.md) | 采集、标签、分割、LoRA 与部署复验规格 |
 | [采集与训练实操手册](docs/COLLECT_AND_TRAIN_GUIDE.md) | 从录屏/截图到 CSV 审核、冻结、基线评估与 LoRA 训练的完整命令行步骤 |
-| [异常检测与人工接管](docs/RISK_GUARD.md) | 可见提示、停止状态机、非固定流程与随机性边界 |
 | [鼠标轨迹与键盘间隔算法](docs/INPUT_VARIATION.md) | V3.0 补充：可复现的 FakeInput 离线仿真 |
-| [需求与验收](docs/REQUIREMENTS.md) | 可检查的交付条件 |
 | [开发路线](docs/ROADMAP.md) | 分批实现及实际状态 |
-| [AGENTS.md](AGENTS.md) | Codex 开发约束 |
 | [运行配置](configs/ori2.yaml) / [500 条实验配置](configs/dataset_500.yaml) | 运行默认值及待完成的真实数据实验 |
 | [评估模板](docs/EVAL_REPORT_TEMPLATE.md) | 基线、微调、硬件和停机证据 |
 | [V2.0 历史设计](docs/Ori2_Luna_Qwen_Game_Agent_V2.md) | 保留原文；冲突处以 V3.0 为准 |

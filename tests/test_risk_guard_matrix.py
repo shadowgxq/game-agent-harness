@@ -1,7 +1,4 @@
-"""RiskGuard 9-fault acceptance matrix and Runtime/FakeInput integration tests.
-
-Directly covers docs/RISK_GUARD.md §7.
-"""
+"""RiskGuard 9-fault acceptance matrix and Runtime/FakeInput integration tests."""
 
 from __future__ import annotations
 
