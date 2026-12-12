@@ -41,6 +41,7 @@ ALLOWED_CAPTURE_BACKENDS = frozenset(
         "dxcam_desktop_duplication",
         "windows_graphics_capture",
         "offline_video",
+        "offline_screenshot",
         "fixture_frames",
     }
 )

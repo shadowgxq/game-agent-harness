@@ -1,4 +1,4 @@
-# Reusable V3.0 scene config example.
+# Uncalibrated example only; regions and edges are placeholders, not verified game transitions.
 # - Fill platforms + edges for calibrated platform-level candidate generation.
 # - Or omit platforms/edges and keep only default_skills for pure-vision generic AI selection.
 scene_id: ori2_room_a
@@ -29,7 +29,7 @@ edges:
     to_platform: P1
     skill: traverse_edge
     key: right
-    description: "从 P0 向右跳到 P1；已验证 P1 可继续到 P2"
+    description: "示例：从 P0 向右跳到 P1（未标定）"
   - edge_id: E02
     from_platform: P1
     to_platform: P2

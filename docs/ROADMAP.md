@@ -1,21 +1,21 @@
 # V3.0 开发路线与实际状态
 
-本次进展：**V3.0 全量代码层模块、数据采集/CSV 审核/GPU LoRA 训练入口、实操手册与统一 CLI 已实现并通过 49 项 `pytest` 自动化验证**（涵盖配置校验、核心协议、`RiskGuard` 9 项故障矩阵、`FakeInput` 与 Win32 `SendInput` 适配器及输入层频次/速度安全熔断、`Runtime`、`LlamaCppWorkerClient`、`OpenAIManagerClient` 与预算限流、离线/Windows 纯视觉采集与通用 YAML 场景感知/OpenCV 模板匹配/风险检测、JSONL 脱敏日志与留证、`INPUT_VARIATION` 算法仿真、`skill_choice_v1` 视频抽帧/截图导入/CSV 审核/冻结/离线评估/GPU LoRA 训练脚本及 `python -m game_agent_harness` 统一 CLI）。Windows 实机抓屏、真实 `SendInput` 交互、GPU/Qwen 推理与 LoRA 训练实跑、真实 500 条游戏素材及云端 Manager 真实 API 压测仍明确标为**未测**。执行步骤见 [EXECUTION_WORKFLOW.md](EXECUTION_WORKFLOW.md)，实操步骤见 [COLLECT_AND_TRAIN_GUIDE.md](COLLECT_AND_TRAIN_GUIDE.md)，统一验收见 [REQUIREMENTS.md](REQUIREMENTS.md)。
+**实施状态：Windows 11 实机已通过只读 DXGI 截屏和本地 Qwen 视觉自检；数据、回放与输入安全在合成夹具上验证。** 见 [Windows 验收与复现](WINDOWS_LOCAL_RUNBOOK.md)。未经人工标定的真实任务、500 条真实素材与正式基线、真实 OS 输入、付费 Manager、LoRA 均未验收；以下按阶段拆分已实现能力与外部验收条件。执行与验收见 [流程](EXECUTION_WORKFLOW.md) 和 [需求](REQUIREMENTS.md)。
 
 ## P0 — 协议、约束与硬件探测
 
 - [x] 实现配置加载与跨字段校验；历史V2冲突项以V3为准。（`game_agent_harness/config.py`，`test_config.py` 通过）
 - [x] 定义技能选择样本、候选快照、Guard代次、假输入及单调时钟协议。（`contracts.py`、`clock.py`、`input_service.py`）
-- [ ] 记录准确GPU/驱动/精度能力，验证6GB或8GB候选模型。（未测：缺目标 GPU 环境）
-- [ ] 运行现有Ori 2只读探针；实现通用任务样本评估前，不把该探针用于冒险岛验收。（未测：缺本地 llama.cpp 与截图）
-- [ ] 检查纯视觉后端和依赖；禁止目标内存、注入/Hook、封包和反作弊规避路径。（配置层静态拦截与白名单已实现；Windows DXcam/WGC 实机采集未测）
+- [x] 记录 GPU、驱动及计算能力；本机 8 GB RTX 4060 Ti 验证 2B Q4_K_M + F16 视觉部署推理。6 GB、0.8B、训练精度仍未测。
+- [x] 用本地结构化技能选择 Worker 完成独立合成视觉基线自检；未运行真实 Ori 2 或冒险岛任务。
+- [x] 校验 Windows 运行时依赖与 DXGI 实机只读采集；WGC 尚未实现。禁止目标内存、注入/Hook、封包和反作弊规避。
 
 退出：可读本地图像并取得有效模型输出；环境和协议可复现，默认无真实输入、无付费Manager。
 
 ## P1 — 500 条最小数据链路
 
-- [ ] 实现离线视频/非注入画面素材导入、抽帧、来源和时间记录。
-- [ ] 用播放器与标注表构建候选快照和人工审核选择；不开发Dataset Studio。
+- [x] 支持合法离线视频抽帧和截图导入，保留视频 PTS 或提供的原始采集时间，并区分名义顺序。
+- [x] 提供 CSV 独立审核与来源记录工具；人工审核及真实素材仍待提供，不开发 Dataset Studio。
 - [ ] 形成500条同一任务族的 `skill_choice_v1` 样本；包含多候选、等待、停止和恢复。
 - [ ] 校验图像/标签、去重、按源会话分组近似400/50/50，冻结测试集及哈希。（工具链 `game_agent_harness/dataset.py` 已实现并在合成夹具通过测试；真实 500 条数据待采集）
 - [ ] 导出可被官方视觉训练器加载的Dataset；验证图片确实解码进入模型输入。（`to_vision_sft_record` 与统一序列化器已实现；真实训练器加载待 P2 实机验证）
@@ -35,7 +35,9 @@
 
 ## P3 — 反馈运行与 RiskGuard
 
-- [ ] 实现OS截图、标定、状态估计、短技能和唯一活动命令。
+- [x] DXGI 只读诊断、离线帧回放、可配置模板状态估计及单一活动技能可用；真实场景标定、在线采集到控制的接线未验收。
+- [x] [Windows 桌面观察台](WINDOWS_LOCAL_RUNBOOK.md#windows-桌面观察台)：手动单帧与本地录像自动抽样分类共用一个入口，自动启停本机模型；可枚举并选择可见窗口，按客户区坐标截图，保留手动坐标兜底。窗口定位逻辑有自动化测试，真实《冒险岛》窗口识别与 Windows DPI/多显示器实机复核仍待验证。
+- [x] 新增通用 `live-observe` 实时只读链：窗口采集 → 可插拔 Manager → 本地视觉 Worker → Runtime/RiskGuard → FakeInput，原始帧直接送 Worker、不落盘；已在离线回归验证帧字节传递。Windows 游戏窗口端到端、真实云 API 与场景适配仍待用户验收。
 - [x] 假输入先验证急停、租约、失焦、帧龄、代次及部分释放失败。（`risk_guard.py`、`input_service.py`、`test_risk_guard_matrix.py` 9 项故障矩阵全通过）
 - [x] 可见警告/验证/未知界面触发暂停；不自动处理验证或自动恢复。（`RiskGuard.evaluate_tick` 与 `manual_rearm` 已验证）
 - [x] 实现候选选择与执行结果反馈；不同起点、目标、误落后重建路线。（`runtime.py` 离线闭环与失败边封闭已验证；实机视觉反馈待接 OS 采集）
@@ -68,7 +70,7 @@
 - V3.0主规格、500条规范、风险检测与逐步执行流程。
 - 同步README、AGENTS、需求、路线、评估模板和配置契约。
 - 原V2保留并标为历史版本；原只读探针继续存在。
-- 后续补充鼠标轨迹与键盘间隔的公式、伪代码和实施流程；输入仿真代码仍未实现。
-- 全量代码层、采集/训练工具与手册：`pyproject.toml`、`configs/scenes/ori2_room_a.yaml`、`docs/COLLECT_AND_TRAIN_GUIDE.md`、`game_agent_harness/{__main__,cli,clock,contracts,config,input_service,win32_input,risk_guard,runtime,budget,manager,worker,capture,perception,logging_store,input_variation,ingest,dataset,evals,training}.py` 及 `tests/test_*.py`（macOS 本地 Python 3.9.6 `.venv` 下 `pytest` 49/49 通过；Windows / Python 3.11 依赖锁定、GPU/Qwen 推理与 LoRA 实训、真实 500 条数据、真实云端 API 延迟/费用及实机交互仍未测）。
+- 可复现的鼠标轨迹与键盘间隔 FakeInput 模拟，默认不启用变化。
+- Windows 运行依赖版本锁、实机验证步骤与本地视觉自检；见 [Windows 验收](WINDOWS_LOCAL_RUNBOOK.md)。
 
-数据、训练、Runtime、Guard及硬件成绩仍待实现/实测，以上勾选项不能随文档合并而自动完成。开发排期按阶段实际障碍更新，不承诺固定14天或固定训练分钟数。
+正式实验仍以真实素材、人工审核、冻结与同规格评估为准，不以合成测试代替。开发排期按实际条件更新，不承诺固定训练时长。

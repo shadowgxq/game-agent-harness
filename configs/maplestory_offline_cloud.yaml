@@ -1,0 +1,18 @@
+# Optional cloud Manager overlay for authorized offline MapleStory N recordings.
+# Requires explicit --allow-cloud-manager and an OpenAI Responses-compatible API.
+profile: maplestory_offline_cloud_planning
+mode: replay
+live_input: false
+environment:
+  game_id: maplestory_n
+  kind: offline_recording
+  authorization_reference: null
+  gameplay_state_source: screen_pixels
+capture:
+  source: recorded_frames
+  backend: offline_video
+input:
+  backend: fake
+manager:
+  provider: openai
+  model: null

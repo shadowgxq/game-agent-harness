@@ -1,4 +1,4 @@
-# V3.0 design contract; Runtime/config loader is not implemented yet.
+# V3.0 runtime defaults. Observe-only and FakeInput; real gameplay has not been validated.
 schema_version: 3
 profile: ori2_room_a
 mode: observe

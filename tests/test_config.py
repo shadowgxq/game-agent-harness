@@ -52,6 +52,23 @@ def test_load_repository_runtime_configs_and_overlays() -> None:
     assert cfg_maple.live_input is False
     assert cfg_maple.input["backend"] == "fake"
 
+    cloud_maple = load_runtime_config(
+        CONFIGS_DIR / "ori2.yaml",
+        game_overlay_path=CONFIGS_DIR / "maplestory_offline_cloud.yaml",
+    )
+    assert cloud_maple.manager["provider"] == "openai"
+    assert cloud_maple.environment["kind"] == "offline_recording"
+    assert cloud_maple.live_input is False
+    assert cloud_maple.input["backend"] == "fake"
+
+    maple_observe = load_runtime_config(
+        CONFIGS_DIR / "ori2.yaml", game_overlay_path=CONFIGS_DIR / "maplestory_window_observe.yaml",
+    )
+    assert maple_observe.mode == "observe"
+    assert maple_observe.environment["game_id"] == "maplestory_n"
+    assert maple_observe.input["backend"] == "fake"
+    assert maple_observe.live_input is False
+
 
 def test_offline_and_replay_configs_reject_live_input_even_with_cli_override() -> None:
     with pytest.raises(ConfigError, match="live_input=true is forbidden"):

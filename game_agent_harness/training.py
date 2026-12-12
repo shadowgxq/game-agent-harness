@@ -21,10 +21,9 @@ from typing import Any, Optional, Sequence
 from game_agent_harness.config import DatasetConfig
 from game_agent_harness.dataset import (
     DatasetValidationError,
-    assert_zero_session_leakage,
-    load_samples_jsonl,
     sha256_file,
     to_vision_sft_record,
+    verify_frozen_dataset_bundle,
 )
 
 
@@ -104,35 +103,17 @@ def check_training_environment() -> TrainingEnvReport:
 def load_frozen_split_sft_records(
     curated_dir: Path,
     *,
-    image_root: Path,
+    image_root: Optional[Path] = None,
     split_name: str,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Verify frozen manifest hashes & zero session leakage, then return TRL vision SFT records."""
+    """Verify the complete frozen bundle before exporting SFT records."""
     if split_name not in ("train", "validation", "test"):
         raise DatasetValidationError(f"Invalid split_name: {split_name!r}")
 
-    samples_path = curated_dir / "samples.jsonl"
-    splits_path = curated_dir / "splits.json"
-    manifest_path = curated_dir / "manifest.json"
-    for p in (samples_path, splits_path, manifest_path):
-        if not p.is_file():
-            raise DatasetValidationError(f"Missing frozen dataset artifact: {p}")
-
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    expected_hashes = manifest.get("hashes", {})
-    if sha256_file(samples_path) != expected_hashes.get("samples.jsonl"):
-        raise DatasetValidationError("samples.jsonl SHA256 mismatch against manifest.json")
-    if sha256_file(splits_path) != expected_hashes.get("splits.json"):
-        raise DatasetValidationError("splits.json SHA256 mismatch against manifest.json")
-
-    samples = load_samples_jsonl(samples_path)
-    splits_payload = json.loads(splits_path.read_text(encoding="utf-8"))
-    splits = splits_payload["splits"]
-    assert_zero_session_leakage(samples, splits)
-
+    samples, splits, manifest = verify_frozen_dataset_bundle(curated_dir, image_root=image_root)
     wanted_ids = set(splits[split_name])
     records = [
-        to_vision_sft_record(s, root_dir=image_root)
+        to_vision_sft_record(s, root_dir=curated_dir)
         for s in samples
         if s.id in wanted_ids
     ]
@@ -143,7 +124,7 @@ def build_training_run_manifest(
     dataset_cfg: DatasetConfig,
     *,
     curated_dir: Path,
-    image_root: Path,
+    image_root: Optional[Path] = None,
     mode: str = "smoke",
 ) -> dict[str, Any]:
     """Build a reproducible P2 training manifest (smoke 20-50 steps or full LoRA run)."""
@@ -180,6 +161,7 @@ def build_training_run_manifest(
         "train_split_count": len(train_records),
         "validation_split_count": len(val_records),
         "dataset_hashes": {
+            "manifest.json": sha256_file(curated_dir / "manifest.json"),
             "samples.jsonl": ds_manifest["hashes"]["samples.jsonl"],
             "splits.json": ds_manifest["hashes"]["splits.json"],
         },
@@ -253,7 +235,7 @@ def run_lora_training(
     dataset_cfg: DatasetConfig,
     *,
     curated_dir: Path,
-    image_root: Path,
+    image_root: Optional[Path] = None,
     output_dir: Optional[Path] = None,
     mode: str = "smoke",
 ) -> dict[str, Any]:

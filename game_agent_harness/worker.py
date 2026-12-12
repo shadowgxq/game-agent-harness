@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import itertools
 import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
-import urllib.error
-import urllib.request
+import time
+from urllib.parse import urlsplit
+
+import httpx
 
 from game_agent_harness.contracts import CandidateSnapshot, Choice, Observation, Plan
+from game_agent_harness.dataset import DatasetValidationError, serialize_choice_input
 from game_agent_harness.evals import parse_choice_json
 
 
 class WorkerError(RuntimeError):
     """Raised when the local Worker endpoint fails or returns an invalid choice."""
+
+
+class WorkerDeadlineError(WorkerError):
+    """The request exceeded its wall-clock budget."""
 
 
 WorkerTransport = Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]]
@@ -27,17 +35,18 @@ def _default_worker_transport(
     payload: dict[str, Any],
     timeout_s: float,
 ) -> dict[str, Any]:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        raise WorkerError(f"Worker HTTP error status={exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise WorkerError(f"Worker network/timeout error: {type(exc).__name__}") from exc
+        with httpx.Client(timeout=timeout_s, trust_env=False, follow_redirects=False) as client:
+            resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise WorkerError(f"Worker HTTP error status={exc.response.status_code}") from None
+    except httpx.TimeoutException:
+        raise WorkerDeadlineError("Worker request timed out") from None
+    except httpx.HTTPError as exc:
+        raise WorkerError(f"Worker network error: {type(exc).__name__}") from None
     try:
-        parsed = json.loads(raw)
+        parsed = resp.json()
     except json.JSONDecodeError as exc:
         raise WorkerError("Worker response was not valid JSON") from exc
     if not isinstance(parsed, dict):
@@ -52,25 +61,28 @@ def serialize_runtime_choice_prompt(
     snapshot: CandidateSnapshot,
 ) -> str:
     """Serialize Goal + State + CandidateSnapshot matching skill_choice_v1 prompt format."""
-    lines = [
-        f"Goal: {plan.goal}",
-        f"Scene: {observation.scene_id or 'unknown'}",
-        f"CandidateSet: {snapshot.candidate_set_id}",
-    ]
-    if observation.unknown_fields:
-        lines.append(f"UnknownFields: {', '.join(observation.unknown_fields)}")
-    lines.append("Candidates:")
-    for opt in snapshot.options:
-        args_str = json.dumps(opt.args, ensure_ascii=False, sort_keys=True)
-        lines.append(f"- {opt.id} | skill={opt.skill} | args={args_str} | {opt.description}")
-    lines.append('Respond with strict JSON only: {"choice":"<candidate_id>"}')
-    return "\n".join(lines)
+    try:
+        return serialize_choice_input(
+            goal=plan.goal, candidate_set_id=snapshot.candidate_set_id,
+            candidates=snapshot.options, scene_id=observation.scene_id,
+            unknown_fields=observation.unknown_fields, visible_state=observation.player_state,
+        )
+    except DatasetValidationError as exc:
+        raise WorkerError("Invalid pre-decision prompt fields") from exc
 
 
-def _encode_image_data_url(frame_path: Path) -> str:
-    suffix = frame_path.suffix.lower()
-    mime = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
-    b64 = base64.b64encode(frame_path.read_bytes()).decode("ascii")
+def _encode_image_data_url(raw: bytes, expected_sha256: Optional[str] = None) -> str:
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise DatasetValidationError("Worker image SHA256 mismatch after bundle verification")
+    if len(raw) > 16 * 1024 * 1024:
+        raise WorkerError("Worker image exceeds 16 MiB")
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    else:
+        raise WorkerError("Worker image must be PNG or JPEG")
+    b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
 
@@ -91,10 +103,19 @@ class LlamaCppWorkerClient:
         max_tokens: int = 32,
         deadline_ms: int = 900,
         transport: Optional[WorkerTransport] = None,
+        expected_frame_hashes: Optional[Mapping[str, str]] = None,
     ) -> None:
+        endpoint = urlsplit(url)
+        if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "::1"}
+                or endpoint.username is not None or endpoint.password is not None
+                or endpoint.path != "/v1/chat/completions" or endpoint.query or endpoint.fragment):
+            raise WorkerError("Worker URL must be literal loopback HTTP /v1/chat/completions")
+        if deadline_ms <= 0 or max_tokens <= 0 or enable_thinking:
+            raise WorkerError("Worker requires positive limits and non-thinking mode")
         self._url = url
         self._model = model
         self._frame_root = frame_root
+        self._expected_frame_hashes = None if expected_frame_hashes is None else dict(expected_frame_hashes)
         self._enable_thinking = bool(enable_thinking)
         self._max_tokens = int(max_tokens)
         self._deadline_ms = int(deadline_ms)
@@ -109,9 +130,13 @@ class LlamaCppWorkerClient:
 
     def _resolve_frame_path(self, frame_ref: str) -> Path:
         p = Path(frame_ref)
-        if p.is_absolute():
+        if self._frame_root is None:
             return p
-        return (self._frame_root / p) if self._frame_root is not None else p
+        root = self._frame_root.resolve()
+        resolved = (root / p).resolve()
+        if not resolved.is_relative_to(root):
+            raise WorkerError("Image path escapes the configured frame root")
+        return resolved
 
     def select_choice(
         self,
@@ -120,33 +145,55 @@ class LlamaCppWorkerClient:
         plan: Plan,
         snapshot: CandidateSnapshot,
         now_mono_ms: int,
+        image_bytes: Optional[bytes] = None,
     ) -> Choice:
+        started = time.perf_counter()
         prompt_text = serialize_runtime_choice_prompt(
             plan=plan,
             observation=observation,
             snapshot=snapshot,
         )
-        content: list[dict[str, Any]] = []
-        frame_path = self._resolve_frame_path(observation.frame_ref)
-        if frame_path.is_file():
-            content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": _encode_image_data_url(frame_path)},
-                }
-            )
-        content.append({"type": "text", "text": prompt_text})
+        if image_bytes is None:
+            frame_path = self._resolve_frame_path(observation.frame_ref)
+            try:
+                with frame_path.open("rb") as image:
+                    image_bytes = image.read(16 * 1024 * 1024 + 1)
+            except OSError:
+                raise WorkerError("Worker requires a readable pre-decision image") from None
+        expected_hash = None
+        if self._expected_frame_hashes is not None:
+            expected_hash = self._expected_frame_hashes.get(observation.frame_ref)
+            if expected_hash is None:
+                raise DatasetValidationError("Worker image is absent from the frozen file list")
+        content = [
+            {"type": "image_url", "image_url": {"url": _encode_image_data_url(image_bytes, expected_hash)}},
+            {"type": "text", "text": prompt_text},
+        ]
 
         payload: dict[str, Any] = {
             "model": self._model,
             "temperature": 0.0,
+            "stream": False,
             "max_tokens": self._max_tokens,
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "skill_choice_v1", "strict": True, "schema": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["choice"], "properties": {
+                        "choice": {"type": "string", "enum": list(snapshot.option_ids())},
+                    },
+                },
+            }},
             "chat_template_kwargs": {"enable_thinking": self._enable_thinking},
             "messages": [{"role": "user", "content": content}],
         }
         headers = {"Content-Type": "application/json"}
 
-        resp = self._transport(self._url, headers, payload, self._deadline_ms / 1000.0)
+        remaining_s = self._deadline_ms / 1000.0 - (time.perf_counter() - started)
+        if remaining_s <= 0:
+            raise WorkerDeadlineError("Worker deadline exceeded during request preparation")
+        resp = self._transport(self._url, headers, payload, remaining_s)
+        if (time.perf_counter() - started) * 1000 >= self._deadline_ms:
+            raise WorkerDeadlineError("Worker response arrived after the deadline")
         raw_text = self._extract_text(resp)
         chosen_id = parse_choice_json(raw_text)
         if chosen_id is None:
@@ -157,7 +204,7 @@ class LlamaCppWorkerClient:
                     "status": "invalid_json",
                 }
             )
-            raise WorkerError(f"Worker output was not valid choice JSON: {raw_text!r}")
+            raise WorkerError("Worker output was not valid choice JSON")
 
         if snapshot.get(chosen_id) is None:
             self._audit_log.append(
@@ -165,12 +212,9 @@ class LlamaCppWorkerClient:
                     "mono_ms": now_mono_ms,
                     "candidate_set_id": snapshot.candidate_set_id,
                     "status": "choice_out_of_snapshot",
-                    "choice": chosen_id,
                 }
             )
-            raise WorkerError(
-                f"Worker selected {chosen_id!r} not in snapshot {snapshot.candidate_set_id!r}"
-            )
+            raise WorkerError("Worker choice is not in snapshot")
 
         self._audit_log.append(
             {
@@ -199,8 +243,9 @@ class LlamaCppWorkerClient:
         choices = resp.get("choices")
         if isinstance(choices, list) and choices:
             first = choices[0]
-            if isinstance(first, Mapping):
+            if isinstance(first, Mapping) and first.get("finish_reason") == "stop":
                 msg = first.get("message")
-                if isinstance(msg, Mapping) and isinstance(msg.get("content"), str):
+                if (isinstance(msg, Mapping) and isinstance(msg.get("content"), str)
+                        and not any(msg.get(key) for key in ("reasoning_content", "reasoning", "tool_calls"))):
                     return msg["content"]
         raise WorkerError("Unable to extract message content from Worker response")

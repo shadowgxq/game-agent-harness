@@ -1,0 +1,30 @@
+# Generic MapleStory N visual-choice candidates for FakeInput-only live acceptance.
+# Window dimensions are taken from the selected window client area at runtime.
+scene_id: maplestory_n_generic
+client_size: [1280, 720]
+player_template_path: null
+player_match_threshold: 0.80
+platforms: []
+edges: []
+default_skills:
+  - id: move_left
+    skill: move_short
+    args: {key: left}
+    description: "短按左方向键"
+  - id: move_right
+    skill: move_short
+    args: {key: right}
+    description: "短按右方向键"
+  - id: jump
+    skill: jump_short
+    args: {key: space}
+    description: "短按空格跳跃"
+  - id: wait
+    skill: wait_and_observe
+    args: {}
+    description: "暂不动作并等待下一帧"
+  - id: ask
+    skill: request_review
+    args: {}
+    description: "请求人工检查"
+risk_templates: []

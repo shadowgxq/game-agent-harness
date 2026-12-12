@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from typing import Any, Mapping, Optional, Sequence
 
 
@@ -68,6 +69,40 @@ FORBIDDEN_FUTURE_SAMPLE_KEYS = frozenset(
         "teacher_post_hoc_summary",
     }
 )
+
+
+_FORBIDDEN_MODEL_INPUT_KEYS = FORBIDDEN_FUTURE_SAMPLE_KEYS | {
+    "label", "choice", "answer", "correct_choice", "expected_choice", "review_status",
+    "label_source", "review_notes", "result", "results", "reward", "success", "outcomes",
+    "answers", "labels", "review", "annotations", "annotation", "ground_truth", "post_hoc",
+}
+
+
+def validate_observable_payload(value: Any, field_name: str = "model input") -> None:
+    """Require finite JSON and reject structured future/answer/review information.
+
+    This validates structure, not the truth of arbitrary strings or human review.
+    Temporal/source evidence and free-text review remain necessary separately.
+    """
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ContractError(f"Non-string key in {field_name}")
+            lower = key.lower()
+            if lower in _FORBIDDEN_MODEL_INPUT_KEYS or lower.startswith((
+                "future_", "teacher_post_hoc", "post_action_", "review_", "next_frame",
+            )):
+                raise ContractError(f"Forbidden future/answer/review field in {field_name}: {key!r}")
+            validate_observable_payload(item, f"{field_name}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            validate_observable_payload(item, field_name)
+    elif value is None or isinstance(value, (str, bool, int)):
+        return
+    elif isinstance(value, float) and math.isfinite(value):
+        return
+    else:
+        raise ContractError(f"Non-finite or non-JSON value in {field_name}")
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -337,6 +372,9 @@ class SkillChoiceSample:
     label: dict[str, str]
     label_source: LabelSource
     review_status: ReviewStatus
+    scene_id: Optional[str] = None
+    unknown_fields: tuple[str, ...] = ()
+    visible_state: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.schema_version != "skill_choice_v1":
@@ -371,6 +409,18 @@ class SkillChoiceSample:
             raise ContractError("label_source must be a LabelSource")
         if not isinstance(self.review_status, ReviewStatus):
             raise ContractError("review_status must be a ReviewStatus")
+        if self.scene_id is not None:
+            _require_non_empty_str(self.scene_id, "scene_id")
+        if not isinstance(self.unknown_fields, tuple):
+            raise ContractError("unknown_fields must be a tuple of distinct field names")
+        if any(not isinstance(name, str) or not name.isidentifier() for name in self.unknown_fields):
+            raise ContractError("unknown_fields must contain identifier-like visible field names")
+        if len(set(self.unknown_fields)) != len(self.unknown_fields):
+            raise ContractError("unknown_fields must not contain duplicates")
+        validate_observable_payload(dict.fromkeys(self.unknown_fields), "unknown_fields")
+        if not isinstance(self.visible_state, dict):
+            raise ContractError("visible_state must be a dict")
+        validate_observable_payload(self.visible_state, "visible_state")
 
     @property
     def choice(self) -> str:
@@ -383,7 +433,7 @@ class SkillChoiceSample:
         return active_count >= 2
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "schema_version": self.schema_version,
             "id": self.id,
             "session_id": self.session_id,
@@ -397,6 +447,14 @@ class SkillChoiceSample:
             "label_source": self.label_source.value,
             "review_status": self.review_status.value,
         }
+        # Omit empty additions so existing skill_choice_v1 JSONL keeps its shape.
+        if self.scene_id is not None:
+            data["scene_id"] = self.scene_id
+        if self.unknown_fields:
+            data["unknown_fields"] = list(self.unknown_fields)
+        if self.visible_state:
+            data["visible_state"] = self.visible_state
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SkillChoiceSample:
@@ -420,6 +478,9 @@ class SkillChoiceSample:
             "label",
             "label_source",
             "review_status",
+            "scene_id",
+            "unknown_fields",
+            "visible_state",
         }
         unknown = set(data.keys()) - allowed
         if unknown:
@@ -442,6 +503,12 @@ class SkillChoiceSample:
 
         raw_label = data.get("label")
         label = dict(raw_label) if isinstance(raw_label, Mapping) else raw_label
+        raw_unknown = data.get("unknown_fields", [])
+        if not isinstance(raw_unknown, list):
+            raise ContractError("unknown_fields must be a JSON list")
+        raw_state = data.get("visible_state", {})
+        if not isinstance(raw_state, Mapping):
+            raise ContractError("visible_state must be a mapping")
 
         return cls(
             schema_version=data.get("schema_version", ""),  # type: ignore[arg-type]
@@ -456,4 +523,7 @@ class SkillChoiceSample:
             label=label,  # type: ignore[arg-type]
             label_source=label_source,
             review_status=review_status,
+            scene_id=data.get("scene_id"),
+            unknown_fields=tuple(raw_unknown),
+            visible_state=dict(raw_state),
         )

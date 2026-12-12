@@ -18,7 +18,7 @@ curation:
   exclude_risk_and_sensitive_scenes: true
   output_root: data/curated/v1
 split:
-  group_by: session_id
+  group_by: session_id+source_group+image_pixels
   keep_related_episodes_together: true
   ratios:
     train: 0.8

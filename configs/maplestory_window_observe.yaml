@@ -1,0 +1,18 @@
+# Read-only live desktop observation profile for generic visual pipeline acceptance.
+# The input backend remains FakeInput. This profile cannot send keys to the game.
+profile: maplestory_window_observe
+mode: observe
+live_input: false
+environment:
+  game_id: maplestory_n
+  kind: single_player
+  authorization_reference: null
+  gameplay_state_source: screen_pixels
+capture:
+  source: os_screen
+  backend: dxcam_desktop_duplication
+input:
+  backend: fake
+manager:
+  provider: fixture
+  model: null

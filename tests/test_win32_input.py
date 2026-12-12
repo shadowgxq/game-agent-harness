@@ -59,19 +59,21 @@ def test_win32_input_lease_focus_partial_release_and_expiry() -> None:
     svc.press("space", press_id="p2", session_id="s1", guard_epoch=1, expires_mono_ms=1120)
     assert set(svc.held_controls.keys()) == {"right", "space"}
 
-    # Focus lost blocks new presses
-    shim.fg_hwnd = 9999
-    with pytest.raises(InputRejectedError, match="focus"):
-        svc.press("left", press_id="p3", session_id="s1", guard_epoch=1, expires_mono_ms=1120)
-
-    # Partial release failure preserves unconfirmed key in ledger & reports PARTIAL_FAILURE
+    # Inject before release: focus rejection now actively releases existing
+    # holds too, rather than waiting for a later controller cleanup call.
     shim.fail_keyup_vks.add(WIN32_VK_MAP["space"])
-    report = svc.release_owned_controls(reason="focus_lost")
+    report = svc.release_owned_controls(reason="guard_stop")
     assert report.status == ReleaseStatus.PARTIAL_FAILURE
     assert report.api_accepted_controls == ("right",)
     assert report.failed_controls == ("space",)
     assert report.remaining_ledger_controls == ("space",)
     assert report.visible_evidence is None
+
+    # Focus loss blocks new presses and independently retries owned releases.
+    shim.fg_hwnd = 9999
+    with pytest.raises(InputRejectedError, match="focus"):
+        svc.press("left", press_id="p3", session_id="s1", guard_epoch=1, expires_mono_ms=1120)
+    assert set(svc.held_controls) == {"space"}
 
     # Once SendInput recovers, lease expiry releases the remaining held key
     shim.fail_keyup_vks.clear()

@@ -48,7 +48,7 @@ py -3.11 -m venv .venv-train
 ## 第 2 步：一键抽帧并生成 Excel/WPS 标注表
 
 ### 情况 A：你录的是视频（`.mp4` 等）
-对每个独立会话执行一次抽帧（`--fps 1.0` 表示每秒抽 1 帧，按节奏可调）：
+对每个独立会话执行一次抽帧（`--fps 1.0` 是抽样频率，不用它推造源时间）。对于同一原始会话分出的多个片段，传入相同的 `--source-group-id`。解码 PTS 不是本机单调时钟；只有已独立验证视频和输入时钟偏移后，才填写 `--pts-to-mono-offset-ms`：
 ```powershell
 .\.venv\Scripts\python.exe -m game_agent_harness dataset extract-video `
   --video data/raw/videos/session_01.mp4 `
@@ -64,8 +64,10 @@ py -3.11 -m venv .venv-train
   --source-dir data/raw/screenshots/session_01 `
   --output-dir data/raw/work `
   --session-id session_01 `
-  --episode-id episode_001
+  --episode-id episode_001 `
+  --capture-times-json data/raw/screenshots/session_01-times.json
 ```
+截图时间 JSON 格式为 `{"frame_001.png": 123456, "frame_002.png": 123506}`（举例），数值必须来自采集器记录的真实单调毫秒值，不可用文件名或固定步长伪造。没有时间映射的截图可以登记，但不能当作正式标签或计时回放的证据。
 
 ### 生成带候选表的 CSV（直接用 Excel / WPS 打开）
 ```powershell
@@ -80,15 +82,15 @@ py -3.11 -m venv .venv-train
 
 ---
 
-## 第 3 步：人工审核 CSV（只改 2 列即可）
+## 第 3 步：人工独立审核安全、候选与答案
 
 用 Excel / WPS 打开 `data/raw/csv/session_01.csv`（已带 UTF-8 BOM，中文不会乱码），对照 `data/raw/work/images/` 里的截图逐行审核：
 
 1. 看 `frame_ref` 对应的截图（决策前画面）。
-2. 在 `choice` 列填入你认为当时最合理的候选 ID（必须存在于该行 `candidates_json` 里，例如 `move_right`、`jump`、`wait`、`ask`）。
-3. 把 `review_status` 从 `pending` 改成 `approved`。
-4. **如果该帧出现弹窗警告、验证码、断线、聊天或私人信息**：不要填 `choice`，直接把 `is_risk_or_sensitive` 改成 `true`，导入时会自动排除隔离。
-5. 如果该帧太模糊、重复或不想用：保持 `review_status` 为 `pending` 或改成 `rejected`，导入时会自动跳过。
+2. 审查该时点的目标、可见状态和每项 `candidates_json`。自动填充只是草稿；只有候选确实合法且说明完整时才将 `candidate_review_status` 改为 `approved`。
+3. 单独确认当时既无风险也无敏感内容，再明确填写 `is_risk_or_sensitive=false`。遇到警告、验证码、断线、聊天或私人信息时填 `true` 并排除；不确定则保留空白且不批准。
+4. 仅依据该时点画面与合法候选，在 `choice` 填写正确候选 ID，再把 `review_status` 改成 `approved`。不得用未来画面或执行结果反推标签。
+5. 模糊、重复或无法确认来源时间的帧保持 `pending` 或标记 `rejected`。
 
 按同样方式处理完所有 session 的 CSV（例如 `session_01.csv` ~ `session_12.csv`，合计约 500 条 `approved`）。
 
@@ -116,7 +118,7 @@ py -3.11 -m venv .venv-train
   --output data/curated/v1 `
   --seed 37
 ```
-成功后会在 `data/curated/v1/` 生成冻结的 `samples.jsonl`、`splits.json` 和 `manifest.json`（含全量 SHA256 哈希）。**测试集从此冻结，严禁用于调参。**
+成功后冻结目录包含样本、来源记录、划分、图像副本及 `manifest.json`（覆盖字节哈希和解码像素指纹）。单独保存 manifest 的 SHA-256，不依赖其自我声明。**测试集从此冻结，严禁用于调参。**
 
 ---
 
@@ -126,7 +128,8 @@ py -3.11 -m venv .venv-train
 ```powershell
 .\.venv\Scripts\python.exe -m game_agent_harness eval run-worker `
   --curated-dir data/curated/v1 `
-  --image-root data/raw/work `
+  --require-experiment-500 `
+  --manifest-sha256 $RecordedManifestSha256 `
   --split validation `
   --model-label qwen35_2b_q4_baseline `
   --run-id baseline_val_v1 `
@@ -137,16 +140,15 @@ py -3.11 -m venv .venv-train
 
 ---
 
-## 第 6 步：一键 GPU 试训（30 step）与正式 LoRA 训练
+## 第 6 步：待验收的 GPU 试训（30 step）与 LoRA 训练
 
-**开始训练前先关闭游戏和 `llama-server`，空出显存！**
+**本次未安装训练栈或执行下列命令。** 现有 CLI 是待验收的通用 Transformers/PEFT 入口，不等于已验证的 Unsloth 配方。以后获准训练时，先确定训练后端和原始 checkpoint 修订，再运行小步数探测；开始前关闭游戏和 `llama-server`，空出显存。
 
 1. **先跑 30 step 试训探测**（验证图片进模型、assistant-only 掩码、loss 有限、峰值显存、保存与重载）：
 ```powershell
 .\.venv-train\Scripts\python.exe -m game_agent_harness train smoke `
   --dataset-config configs/dataset_500.yaml `
   --curated-dir data/curated/v1 `
-  --image-root data/raw/work `
   --output-dir runs/train/smoke_v1
 ```
 查看 `runs/train/smoke_v1/run_manifest.json` 中的 `peak_vram_gb`、`samples_per_second`、`train_loss` 和 `reload_verified`。如果 6GB 显卡跑 2B OOM，按 [DATASET_500.md](DATASET_500.md) 评估缩小图片或切到 `Qwen/Qwen3.5-0.8B`（并重测 0.8B 基线）。
@@ -156,7 +158,6 @@ py -3.11 -m venv .venv-train
 .\.venv-train\Scripts\python.exe -m game_agent_harness train run `
   --dataset-config configs/dataset_500.yaml `
   --curated-dir data/curated/v1 `
-  --image-root data/raw/work `
   --output-dir runs/train/lora_v1
 ```
 训练完成后会在 `runs/train/lora_v1/adapter` 输出 LoRA Adapter 与处理器，并在 `run_manifest.json` 记录完整可复现清单。
@@ -170,7 +171,6 @@ py -3.11 -m venv .venv-train
 ```powershell
 .\.venv\Scripts\python.exe -m game_agent_harness eval run-worker `
   --curated-dir data/curated/v1 `
-  --image-root data/raw/work `
   --split test `
   --model-label qwen35_2b_q4_lora_v1 `
   --run-id lora_test_v1 `

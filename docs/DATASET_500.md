@@ -1,6 +1,6 @@
 # V3.0：500 条技能选择数据与首次 LoRA 实验
 
-**状态：实施规格，数据采集、导出器和训练入口待实现；本次文档更新没有完成真实采集或训练。** 用户已确认把小规模专项训练纳入 V3.0。本文件替代 V2.0 中“首版不训练”的范围约定，配置见 [dataset_500.yaml](../configs/dataset_500.yaml)。
+**状态：离线导入、审核、冻结、SFT 导出和基线入口已实现；没有真实的 500 条数据，也未运行训练。** 用户已确认把小规模专项训练纳入 V3.0。本文件替代 V2.0 中“首版不训练”的范围约定，配置见 [dataset_500.yaml](../configs/dataset_500.yaml)。
 
 ## 1. 第一版只交付一个实验
 
@@ -83,7 +83,7 @@ reports/<run_id>.md
 
 规范 JSONL 保存路径；训练加载器负责解码图片和序列化目标、候选。TRL 的视觉对话格式包含真正的 `image/images` 数据及 image/text 消息块，不能仅把路径文字发给模型。[官方格式说明](https://huggingface.co/docs/trl/dataset_formats#vision-datasets)
 
-下面是加载后的一条**逻辑格式**，不是仓库已实现的导出命令：
+下面是加载后的一条**逻辑格式**。`dataset export-sft` 导出的是带图片路径和同一提示模板的 JSONL；具体训练器解码和掩码仍需实测：
 
 ```python
 {
@@ -149,4 +149,4 @@ GGUF 是本项目的推理部署产物，不作为普通 TRL/PEFT 训练输入�
 - 提交同规格未训练/LoRA 的独立测试报告，明确有提升、无提升或证据不足。
 - 若声称可以部署，必须另有 GGUF 视觉和协议复验；离线选择正确不代表游戏交互成功。
 
-当前可执行的仓库工具仍是 `probe_worker.py` 的只读视觉探针。采集、标注导出、训练及上述验收入口属于 **V3.0 待实现步骤**；本文件不提供伪装成现成命令的 `dataset/train` CLI。实施时先把规范 JSONL 加载进选定的官方 notebook 跑通，验证可复现后再封装项目命令。
+当前命令见 [采集和训练实操手册](COLLECT_AND_TRAIN_GUIDE.md) 与 [Windows 验收手册](WINDOWS_LOCAL_RUNBOOK.md)。`dataset` 支持离线导入、审核表、冻结包校验及 SFT 导出，`eval run-worker` 支持本地 Worker 基线，`train plan` 只生成计划。项目内通用训练入口尚未实跑，不能当作已经验证的 Unsloth 官方流程。

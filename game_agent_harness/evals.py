@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 import math
 from typing import Optional, Sequence
 
-from game_agent_harness.contracts import SkillChoiceSample
+from game_agent_harness.contracts import LabelSource, ReviewStatus, SkillChoiceSample
+from game_agent_harness.dataset import DatasetValidationError, _validate_sample, strict_json_loads
 
 PASSIVE_SKILLS = frozenset({"wait_and_observe", "request_review", "stop"})
 
@@ -53,6 +53,7 @@ class OfflineEvalSummary:
     latency_p50_ms: float
     latency_p95_ms: float
     outcomes: tuple[SampleEvalOutcome, ...]
+    missing_prediction_count: int = 0
 
     @property
     def accuracy(self) -> float:
@@ -60,22 +61,19 @@ class OfflineEvalSummary:
 
 
 def parse_choice_json(raw_output: str) -> Optional[str]:
-    """Parse strict {"choice": "<id>"} output, stripping optional fenced markdown."""
-    text = raw_output.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 3 and lines[-1].strip() == "```":
-            text = "\n".join(lines[1:-1]).strip()
+    """Parse exactly one strict JSON choice; do not repair or normalize a model answer."""
+    if not isinstance(raw_output, str):
+        return None
     try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
+        obj = strict_json_loads(raw_output)
+    except (ValueError, TypeError):
         return None
-    if not isinstance(obj, dict) or set(obj.keys()) != {"choice"}:
+    if not isinstance(obj, dict) or set(obj) != {"choice"}:
         return None
-    val = obj.get("choice")
-    if not isinstance(val, str) or not val.strip():
+    val = obj["choice"]
+    if not isinstance(val, str) or not val.strip() or val != val.strip():
         return None
-    return val.strip()
+    return val
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
@@ -90,8 +88,32 @@ def evaluate_predictions(
     samples: Sequence[SkillChoiceSample],
     predictions: Sequence[PredictionRecord],
 ) -> OfflineEvalSummary:
-    """Evaluate predictions against ground-truth skill_choice_v1 samples."""
-    pred_map = {p.sample_id: p for p in predictions}
+    """Evaluate every approved sample once, with no last-record-wins ambiguity."""
+    if not samples:
+        raise DatasetValidationError("Evaluation requires at least one approved sample")
+    sample_ids = {sample.id for sample in samples}
+    if len(sample_ids) != len(samples):
+        raise DatasetValidationError("Duplicate sample IDs in evaluation")
+    for sample in samples:
+        _validate_sample(sample)
+        if sample.review_status != ReviewStatus.APPROVED or sample.label_source != LabelSource.HUMAN_REVIEW:
+            raise DatasetValidationError("Evaluation requires approved human-reviewed ground truth")
+    pred_map: dict[str, PredictionRecord] = {}
+    for prediction in predictions:
+        if prediction.sample_id not in sample_ids:
+            raise DatasetValidationError(f"Prediction for unknown sample: {prediction.sample_id!r}")
+        if prediction.sample_id in pred_map:
+            raise DatasetValidationError(f"Duplicate prediction: {prediction.sample_id!r}")
+        latency = prediction.latency_ms
+        if (isinstance(latency, bool) or not isinstance(latency, (int, float))
+                or not math.isfinite(latency) or latency < 0):
+            raise DatasetValidationError("Prediction latency must be finite and non-negative")
+        if (not isinstance(prediction.raw_output, str) or type(prediction.timed_out) is not bool
+                or type(prediction.expired) is not bool):
+            raise DatasetValidationError("Invalid prediction output/status field types")
+        if prediction.timed_out and prediction.expired:
+            raise DatasetValidationError("Prediction cannot be both timed out and expired")
+        pred_map[prediction.sample_id] = prediction
     outcomes: list[SampleEvalOutcome] = []
     latencies: list[float] = []
 
@@ -106,6 +128,7 @@ def evaluate_predictions(
     timeouts = 0
     expired = 0
     invalid_outputs = 0
+    missing_predictions = 0
 
     for sample in samples:
         pred = pred_map.get(sample.id)
@@ -121,8 +144,9 @@ def evaluate_predictions(
 
         if pred is None:
             invalid_outputs += 1
-            outcomes.append(SampleEvalOutcome(sample.id, sample.choice, None, "invalid_json", 0.0))
-            latencies.append(0.0)
+            missing_predictions += 1
+            outcomes.append(SampleEvalOutcome(sample.id, sample.choice, None, "missing_prediction", 0.0))
+            # Missing observations have no measured latency. Invented zeros bias P50/P95.
             continue
 
         latencies.append(pred.latency_ms)
@@ -180,6 +204,7 @@ def evaluate_predictions(
         latency_p50_ms=_percentile(latencies, 0.50),
         latency_p95_ms=_percentile(latencies, 0.95),
         outcomes=tuple(outcomes),
+        missing_prediction_count=missing_predictions,
     )
 
 
@@ -213,7 +238,10 @@ def render_eval_report_markdown(
                 f"| {summary.latency_p50_ms:.1f}/{summary.latency_p95_ms:.1f} | 未测 |"
             ),
             "",
-            f"- 超时：{summary.timeout_count}；过期：{summary.expired_count}；非法输出：{summary.invalid_output_count}",
+            f"- 严格 JSON：{summary.valid_json}/{summary.total}；合法候选：{summary.valid_candidate}/{summary.total}",
+            f"- 保守标签选择正确：{summary.passive_correct}/{summary.passive_total}；未正确选择：{summary.passive_total - summary.passive_correct}",
+            f"- 超时：{summary.timeout_count}；过期：{summary.expired_count}；非法输出（含缺失）：{summary.invalid_output_count}；缺失预测：{summary.missing_prediction_count}",
+            "- 延迟仅包含实际返回的测量记录（包括超时/过期）；缺失预测不伪造为 0 ms",
             "- GPU/训练资源/实机交互：未测",
             *(["", extra_notes] if extra_notes else []),
             "",

@@ -1,28 +1,27 @@
-"""Windows independent SendInput backend with lease watchdog and foreground checks.
+"""Explicitly authorized Win32 input with an in-process lease watchdog.
 
-Refuses execution on non-Windows hosts unless an explicit test shim is provided.
-Strictly separates SendInput API acceptance from game-side confirmation (docs/RISK_GUARD.md §4).
+Tests must inject Win32ApiShim; importing this module never opens user32 or sends
+input. A watchdog thread covers controller/model stalls, NOT process death,
+interpreter-wide stalls, or a blocked user32 call. Those need a separate process
+and real-machine validation before any stronger guarantee can be made.
 """
 
 from __future__ import annotations
 
 import ctypes
 import sys
-import threading
 from typing import Optional, Protocol, runtime_checkable
 
-from game_agent_harness.clock import Clock
-from game_agent_harness.contracts import Observation, ReleaseStatus
+from game_agent_harness.clock import Clock, FakeClock
+from game_agent_harness.contracts import ReleaseStatus
 from game_agent_harness.input_service import (
     HeldControl,
-    InputLease,
     InputRejectedError,
-    InputSafetyEnforcer,
     InputSafetyLimits,
-    ReleaseReport,
+    _LeasedInputService,
 )
 
-# Minimal Win32 virtual key map for calibrated single-player / sandbox skills.
+# This is a local input allowlist, not permission to use an online game.
 WIN32_VK_MAP: dict[str, int] = {
     "left": 0x25,
     "up": 0x26,
@@ -42,325 +41,138 @@ WIN32_VK_MAP: dict[str, int] = {
 
 @runtime_checkable
 class Win32ApiShim(Protocol):
-    """Low-level Win32 input & foreground window API abstraction (ctypes on Windows; mock in tests)."""
+    """OS boundary, replaced in every automated test."""
 
     def get_foreground_window(self) -> int: ...
 
-    def send_key_event(self, vk_code: int, *, is_key_up: bool) -> int:
-        """Return number of events inserted into OS input stream (1 = accepted, 0 = failed)."""
-        ...
+    def send_key_event(self, vk_code: int, *, is_key_up: bool) -> int: ...
 
     def send_mouse_move(self, x: float, y: float) -> int: ...
 
 
+# INPUT's union must include MOUSEINPUT even when sending only keyboard events.
+# Otherwise sizeof(INPUT) is too small and SendInput rejects cbSize. Fixed-width
+# Windows types also let layout tests run on non-Windows hosts without user32.
+class _MouseInput(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_int32), ("dy", ctypes.c_int32),
+        ("mouseData", ctypes.c_uint32), ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32), ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _KeyboardInput(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_uint16), ("wScan", ctypes.c_uint16),
+        ("dwFlags", ctypes.c_uint32), ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _HardwareInput(ctypes.Structure):
+    _fields_ = [("uMsg", ctypes.c_uint32), ("wParamL", ctypes.c_uint16), ("wParamH", ctypes.c_uint16)]
+
+
+class _InputUnion(ctypes.Union):
+    _fields_ = [("mi", _MouseInput), ("ki", _KeyboardInput), ("hi", _HardwareInput)]
+
+
+class _Win32Input(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("union", _InputUnion)]
+
+
 class _RealWin32Api:
-    """Real Win32 user32.dll SendInput / GetForegroundWindow bridge (Windows only)."""
+    """user32 bridge, instantiated only after explicit live-input checks."""
 
     INPUT_KEYBOARD = 1
+    KEYEVENTF_EXTENDEDKEY = 0x0001
     KEYEVENTF_KEYUP = 0x0002
 
     def __init__(self) -> None:
         if sys.platform != "win32":
             raise RuntimeError("Real Win32 SendInput is only available on Windows (win32)")
         self._user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        self._user32.GetForegroundWindow.argtypes = []
+        self._user32.GetForegroundWindow.restype = ctypes.c_void_p
+        self._user32.SendInput.argtypes = [ctypes.c_uint32, ctypes.POINTER(_Win32Input), ctypes.c_int]
+        self._user32.SendInput.restype = ctypes.c_uint32
+        self._user32.SetCursorPos.argtypes = [ctypes.c_int32, ctypes.c_int32]
+        self._user32.SetCursorPos.restype = ctypes.c_int
 
     def get_foreground_window(self) -> int:
-        return int(self._user32.GetForegroundWindow())
+        return int(self._user32.GetForegroundWindow() or 0)
 
     def send_key_event(self, vk_code: int, *, is_key_up: bool) -> int:
-        class KEYBDINPUT(ctypes.Structure):
-            _fields_ = [
-                ("wVk", ctypes.c_ushort),
-                ("wScan", ctypes.c_ushort),
-                ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong),
-                ("dwExtraInfo", ctypes.c_void_p),
-            ]
-
-        class _INPUT_UNION(ctypes.Union):
-            _fields_ = [("ki", KEYBDINPUT)]
-
-        class INPUT(ctypes.Structure):
-            _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
-
         flags = self.KEYEVENTF_KEYUP if is_key_up else 0
-        inp = INPUT(
+        if vk_code in (0x25, 0x26, 0x27, 0x28):
+            flags |= self.KEYEVENTF_EXTENDEDKEY
+        event = _Win32Input(
             type=self.INPUT_KEYBOARD,
-            union=_INPUT_UNION(
-                ki=KEYBDINPUT(wVk=vk_code, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)
-            ),
+            union=_InputUnion(ki=_KeyboardInput(
+                wVk=vk_code, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0,
+            )),
         )
-        return int(self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)))
+        return int(self._user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(_Win32Input)))
 
     def send_mouse_move(self, x: float, y: float) -> int:
         return int(self._user32.SetCursorPos(int(round(x)), int(round(y))))
 
 
-class Win32SendInputService:
-    """Independent Win32 SendInput service implementing InputBackend.
+class Win32SendInputService(_LeasedInputService):
+    """Keyboard/cursor backend with explicit local-environment authorization.
 
-    - Requires explicit live_input=True and allowed environment_kind ('single_player' or 'sandbox').
-    - Refuses 'offline_recording' unconditionally.
-    - Runs an optional background lease watchdog thread so stalled callers still trigger release.
+    Real input ALWAYS starts the thread watchdog and requires a real clock.
+    Injected shims may disable the thread for deterministic tests; FakeClock
+    shims default to manual polling, just like FakeInputService. This class is
+    deliberately NOT a FakeInputService subtype (simulation must never send OS
+    input). API acceptance never implies game-side confirmation.
     """
 
     def __init__(
-        self,
-        clock: Clock,
-        *,
-        target_hwnd: int,
-        environment_kind: str,
-        live_input: bool,
-        lease_duration_ms: int = 150,
+        self, clock: Clock, *, target_hwnd: int, environment_kind: str,
+        live_input: bool, lease_duration_ms: int = 150,
         safety_limits: Optional[InputSafetyLimits] = None,
         api_shim: Optional[Win32ApiShim] = None,
-        start_watchdog: bool = False,
-        watchdog_poll_s: float = 0.01,
+        start_watchdog: Optional[bool] = None, watchdog_poll_s: float = 0.01,
     ) -> None:
-        if not live_input:
+        if live_input is not True:
             raise PermissionError("Win32SendInputService requires explicit live_input=True")
         if environment_kind not in ("single_player", "sandbox"):
-            raise PermissionError(
-                f"Win32SendInputService refused for environment_kind={environment_kind!r}"
-            )
-        if lease_duration_ms <= 0:
-            raise ValueError("lease_duration_ms must be > 0")
-
-        self._clock = clock
-        self._target_hwnd = int(target_hwnd)
-        self._lease_duration_ms = lease_duration_ms
-        self._safety = InputSafetyEnforcer(safety_limits)
+            raise PermissionError(f"Win32SendInputService refused for environment_kind={environment_kind!r}")
+        if type(target_hwnd) is not int or not 0 < target_hwnd < 2 ** (8 * ctypes.sizeof(ctypes.c_void_p)):
+            raise ValueError("target_hwnd must be a positive, pointer-sized window handle")
+        if api_shim is None:
+            if start_watchdog is False:
+                raise PermissionError("The watchdog cannot be disabled for real Win32 input")
+            if isinstance(clock, FakeClock):
+                raise PermissionError("Real Win32 input requires a real monotonic clock, not FakeClock")
+            start_watchdog = True
+        self._target_hwnd = target_hwnd
         self._api: Win32ApiShim = api_shim if api_shim is not None else _RealWin32Api()
-        self._lock = threading.Lock()
-        self._min_valid_guard_epoch = 0
-        self._active_lease: Optional[InputLease] = None
-        self._held: dict[str, HeldControl] = {}
-        self._stop_watchdog = threading.Event()
-        self._watchdog_thread: Optional[threading.Thread] = None
-
-        if start_watchdog:
-            self._watchdog_thread = threading.Thread(
-                target=self._watchdog_loop,
-                args=(watchdog_poll_s,),
-                daemon=True,
-                name="win32-input-lease-watchdog",
-            )
-            self._watchdog_thread.start()
-
-    def _watchdog_loop(self, poll_s: float) -> None:
-        while not self._stop_watchdog.wait(poll_s):
-            self.check_lease_expiry()
-
-    def close(self) -> ReleaseReport:
-        self._stop_watchdog.set()
-        if self._watchdog_thread is not None:
-            self._watchdog_thread.join(timeout=0.5)
-        return self.release_owned_controls(reason="service_close")
-
-    @property
-    def held_controls(self) -> dict[str, HeldControl]:
-        with self._lock:
-            return dict(self._held)
+        super().__init__(clock, lease_duration_ms=lease_duration_ms, safety_limits=safety_limits,
+                         start_watchdog=start_watchdog, watchdog_poll_s=watchdog_poll_s)
 
     def _is_target_focused(self) -> bool:
         return self._api.get_foreground_window() == self._target_hwnd
 
-    def grant_or_renew_lease(
-        self,
-        *,
-        session_id: str,
-        guard_epoch: int,
-        observation: Observation,
-        max_observation_age_ms: int,
-    ) -> InputLease:
-        with self._lock:
-            now = self._clock.now_mono_ms()
-            if not self._is_target_focused():
-                raise InputRejectedError("Target window is not in foreground")
-            if guard_epoch < self._min_valid_guard_epoch:
-                raise InputRejectedError("Stale guard_epoch")
-            if not observation.capture_backend_healthy:
-                raise InputRejectedError("Capture backend unhealthy")
-            if observation.age_ms(now) > max_observation_age_ms:
-                raise InputRejectedError("Observation too old for lease renewal")
+    def _normalize_control_id(self, control_id: str) -> str:
+        # A/a are one physical key. Canonicalize before ownership/rate checks.
+        return super()._normalize_control_id(control_id).lower()
 
-            lease = InputLease(
-                session_id=session_id,
-                guard_epoch=guard_epoch,
-                granted_mono_ms=now,
-                expires_mono_ms=now + self._lease_duration_ms,
-                observation_id=observation.observation_id,
-                observation_captured_mono_ms=observation.captured_mono_ms,
-                revoked=False,
-            )
-            self._active_lease = lease
-            return lease
-
-    def revoke_lease(self, new_guard_epoch: int) -> None:
-        with self._lock:
-            if new_guard_epoch > self._min_valid_guard_epoch:
-                self._min_valid_guard_epoch = new_guard_epoch
-            if self._active_lease is not None:
-                self._active_lease.revoked = True
-
-    def press(
-        self,
-        control_id: str,
-        *,
-        kind: str = "key",
-        press_id: str,
-        session_id: str,
-        guard_epoch: int,
-        expires_mono_ms: int,
-    ) -> None:
+    def _validate_control(self, control_id: str, kind: str) -> None:
         if kind != "key":
-            raise InputRejectedError("Win32SendInputService V3.0 initial version supports keyboard keys only")
-        vk = WIN32_VK_MAP.get(control_id)
-        if vk is None:
+            raise InputRejectedError("Win32SendInputService supports keyboard keys only")
+        if control_id not in WIN32_VK_MAP:
             raise InputRejectedError(f"Control {control_id!r} not in allowed WIN32_VK_MAP")
 
-        with self._lock:
-            now = self._clock.now_mono_ms()
-            if not self._is_target_focused():
-                raise InputRejectedError("Target window lost focus")
-            if self._active_lease is None or not self._active_lease.is_active(now):
-                raise InputRejectedError("No active input lease")
-            if self._active_lease.session_id != session_id or guard_epoch != self._active_lease.guard_epoch:
-                raise InputRejectedError("Lease session/epoch mismatch")
-            if now >= expires_mono_ms:
-                raise InputRejectedError("Action expired")
-            if control_id in self._held:
-                raise InputRejectedError(f"Key {control_id!r} already held")
+    def _send_press(self, held: HeldControl) -> bool:
+        return self._api.send_key_event(WIN32_VK_MAP[held.control_id], is_key_up=False) == 1
 
-            limit_reason = self._safety.check_and_record_press(control_id, now)
-            if limit_reason is not None:
-                raise InputRejectedError(f"Input safety limit triggered: {limit_reason}")
+    def _send_release(self, held: HeldControl) -> ReleaseStatus:
+        inserted = self._api.send_key_event(WIN32_VK_MAP[held.control_id], is_key_up=True)
+        return ReleaseStatus.API_ACCEPTED if inserted == 1 else ReleaseStatus.FAILED
 
-            inserted = self._api.send_key_event(vk, is_key_up=False)
-            if inserted != 1:
-                raise InputRejectedError(f"SendInput keydown returned {inserted} for {control_id!r}")
-
-            self._held[control_id] = HeldControl(
-                control_id=control_id,
-                kind=kind,
-                press_id=press_id,
-                session_id=session_id,
-                guard_epoch=guard_epoch,
-                acquired_mono_ms=now,
-                expires_mono_ms=expires_mono_ms,
-            )
-
-    def release(
-        self,
-        control_id: str,
-        *,
-        press_id: str,
-        session_id: str,
-        guard_epoch: int,
-    ) -> None:
-        vk = WIN32_VK_MAP.get(control_id)
-        if vk is None:
-            raise InputRejectedError(f"Control {control_id!r} not in WIN32_VK_MAP")
-        with self._lock:
-            held = self._held.get(control_id)
-            if held is None:
-                raise InputRejectedError(f"Key {control_id!r} is not held")
-            if (
-                held.session_id != session_id
-                or held.guard_epoch != guard_epoch
-                or held.press_id != press_id
-            ):
-                raise InputRejectedError("Ordinary release ownership mismatch")
-            inserted = self._api.send_key_event(vk, is_key_up=True)
-            if inserted != 1:
-                raise InputRejectedError(f"SendInput keyup returned {inserted} for {control_id!r}")
-            del self._held[control_id]
-
-    def move_cursor(
-        self,
-        x: float,
-        y: float,
-        *,
-        session_id: str,
-        guard_epoch: int,
-        expires_mono_ms: int,
-    ) -> None:
-        with self._lock:
-            now = self._clock.now_mono_ms()
-            if not self._is_target_focused():
-                raise InputRejectedError("Target window lost focus")
-            if self._active_lease is None or not self._active_lease.is_active(now):
-                raise InputRejectedError("No active input lease")
-            if self._active_lease.session_id != session_id or guard_epoch != self._active_lease.guard_epoch:
-                raise InputRejectedError("Lease session/epoch mismatch")
-            if now >= expires_mono_ms:
-                raise InputRejectedError("Action expired")
-            limit_reason = self._safety.check_and_record_cursor_move(float(x), float(y), now)
-            if limit_reason is not None:
-                raise InputRejectedError(f"Input safety limit triggered: {limit_reason}")
-            self._api.send_mouse_move(x, y)
-
-    def release_owned_controls(self, reason: str = "guard_stop") -> ReleaseReport:
-        """Trusted safety release: never blocked by revoked lease, old epoch, or focus loss."""
-        with self._lock:
-            now = self._clock.now_mono_ms()
-            requested = tuple(sorted(self._held.keys()))
-            if not requested:
-                return ReleaseReport(
-                    reason=reason,
-                    requested_controls=(),
-                    api_accepted_controls=(),
-                    failed_controls=(),
-                    remaining_ledger_controls=(),
-                    status=ReleaseStatus.API_ACCEPTED,
-                    completed_mono_ms=now,
-                    visible_evidence=None,
-                )
-
-            accepted: list[str] = []
-            failed: list[str] = []
-            for ctrl in requested:
-                vk = WIN32_VK_MAP[ctrl]
-                try:
-                    inserted = self._api.send_key_event(vk, is_key_up=True)
-                except Exception:  # noqa: BLE001
-                    inserted = 0
-                if inserted == 1:
-                    del self._held[ctrl]
-                    accepted.append(ctrl)
-                else:
-                    failed.append(ctrl)
-
-            remaining = tuple(sorted(self._held.keys()))
-            if not failed:
-                status = ReleaseStatus.API_ACCEPTED
-            elif accepted:
-                status = ReleaseStatus.PARTIAL_FAILURE
-            else:
-                status = ReleaseStatus.FAILED
-
-            return ReleaseReport(
-                reason=reason,
-                requested_controls=requested,
-                api_accepted_controls=tuple(accepted),
-                failed_controls=tuple(failed),
-                remaining_ledger_controls=remaining,
-                status=status,
-                completed_mono_ms=now,
-                visible_evidence=None,
-            )
-
-    def check_lease_expiry(self) -> Optional[ReleaseReport]:
-        with self._lock:
-            now = self._clock.now_mono_ms()
-            lease_expired = (
-                self._active_lease is not None
-                and not self._active_lease.revoked
-                and now >= self._active_lease.expires_mono_ms
-            )
-            any_hold_expired = any(now >= h.expires_mono_ms for h in self._held.values())
-            if not (lease_expired or any_hold_expired):
-                return None
-            if self._active_lease is not None:
-                self._active_lease.revoked = True
-        return self.release_owned_controls(reason="lease_expired")
+    def _send_move(self, x: float, y: float) -> bool:
+        if not (-2**31 <= round(x) < 2**31 and -2**31 <= round(y) < 2**31):
+            raise InputRejectedError("Cursor coordinates exceed Win32 signed 32-bit range")
+        return self._api.send_mouse_move(x, y) != 0

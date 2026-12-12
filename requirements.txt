@@ -1,11 +1,13 @@
-# Initial dependencies from V2.0 §4.1; resolve on Windows / Python 3.11.
-# Create requirements.lock after verified installation.
+# Portable runtime/development dependencies (no GPU training stack).
+# For the verified Windows x64 / Python 3.11 resolution use requirements-win-py311.lock.
 huggingface_hub
 httpx
 pydantic
 PyYAML
 numpy
 opencv-python
-dxcam
+dxcam==0.3.0; sys_platform == 'win32'
 pytest
 openai
+Pillow
+tzdata; sys_platform == 'win32'

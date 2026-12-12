@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import itertools
+import math
 from pathlib import Path
 import sys
-from typing import Optional, Protocol, Sequence, runtime_checkable
+import threading
+import time
+from typing import Callable, Optional, Protocol, Sequence, runtime_checkable
 
 from game_agent_harness.clock import Clock
 from game_agent_harness.config import ALLOWED_CAPTURE_BACKENDS
@@ -49,13 +52,15 @@ class OfflineFrameEntry:
     width: int = 1280
     height: int = 720
     backend_healthy: bool = True
+    is_duplicate_frame: bool = False
+    expected_sha256: Optional[str] = None
 
 
 class OfflineFrameSource:
     """Deterministic frame source for lawful offline recordings and test fixtures.
 
-    Preserves original capture timestamps (pts_ms + origin_mono_ms); duplicate content
-    frames retain the original captured_mono_ms rather than being re-stamped as fresh.
+    Preserves source PTS; only an explicitly repeated capture retains the prior
+    capture time. Two separately recorded frames can have identical pixels.
     """
 
     def __init__(
@@ -90,9 +95,15 @@ class OfflineFrameSource:
             if p.is_file():
                 raw_bytes = p.read_bytes()
                 content_hash = hashlib.sha256(raw_bytes).hexdigest()
+        if entry.expected_sha256 is not None and content_hash != entry.expected_sha256:
+            raise CaptureError("Offline frame disappeared or changed after index verification (SHA256)")
 
         candidate_mono = self._origin_mono_ms + entry.pts_ms
-        is_dup = content_hash is not None and content_hash == self._last_hash
+        is_dup = entry.is_duplicate_frame
+        if is_dup and (self._last_fresh_mono_ms is None or content_hash != self._last_hash):
+            raise CaptureError("Repeated offline capture has no matching preceding frame")
+        if self._last_fresh_mono_ms is not None and candidate_mono < self._last_fresh_mono_ms:
+            raise CaptureError("Offline capture timestamp went backwards")
         if is_dup and self._last_fresh_mono_ms is not None:
             # Never re-stamp a repeated frame as fresh!
             captured_mono = self._last_fresh_mono_ms
@@ -116,10 +127,10 @@ class OfflineFrameSource:
 
 
 class WindowsDesktopCaptureSource:
-    """Reviewed non-injecting Windows OS screen capture adapter (DXcam / WGC).
+    """Read-only DXGI adapter. Polling never waits for the next desktop update.
 
-    Strictly refuses non-Windows hosts or unreviewed backends. Preserves original
-    capture timestamps when duplicate frames occur.
+    DXcam pairs frames with QPC timestamps. The reader thread translates those
+    into the SystemClock domain; polls never assign a new time to cached pixels.
     """
 
     def __init__(
@@ -127,69 +138,106 @@ class WindowsDesktopCaptureSource:
         clock: Clock,
         *,
         backend: str = "dxcam_desktop_duplication",
-        client_size: tuple[int, int] = (1280, 720),
-        video_mode: bool = False,
-        camera_factory: Optional[object] = None,
+        region: Optional[tuple[int, int, int, int]] = None,
+        device_index: int = 0,
+        output_index: int = 0,
+        target_fps: int = 20,
+        camera_factory: Optional[Callable[[], object]] = None,
     ) -> None:
-        if backend not in ("dxcam_desktop_duplication", "windows_graphics_capture"):
-            raise CaptureError(
-                f"WindowsDesktopCaptureSource only supports reviewed OS capture backends, got {backend!r}"
+        from game_agent_harness.clock import SystemClock
+
+        if backend != "dxcam_desktop_duplication":
+            raise CaptureError(f"Capture backend not implemented: {backend!r}")
+        if camera_factory is None:
+            if sys.platform != "win32":
+                raise CaptureError("WindowsDesktopCaptureSource requires Windows")
+            if not isinstance(clock, SystemClock):
+                raise CaptureError("DXGI timestamps require SystemClock")
+            import dxcam
+
+            camera_factory = lambda: dxcam.create(
+                device_idx=device_index, output_idx=output_index, output_color="BGR", backend="dxgi"
             )
         self._clock = clock
         self._backend = backend
-        self._client_size = client_size
-        self._video_mode = bool(video_mode)
-        self._counter = itertools.count(1)
-        self._last_hash: Optional[str] = None
-        self._last_fresh_mono_ms: Optional[int] = None
+        self._latest: Optional[CapturedFrame] = None
+        self._last_polled: Optional[str] = None
+        self._failure: Optional[str] = None
+        self._lock = threading.Lock()
+        self._closing = threading.Event()
+        try:
+            self._camera = camera_factory()
+            self._camera.start(region=region, target_fps=target_fps, video_mode=False)
+        except Exception as exc:
+            if hasattr(self, "_camera"):
+                self._camera.release()
+            raise CaptureError(f"DXGI initialization failed ({type(exc).__name__}: {exc})") from exc
+        self._reader = threading.Thread(target=self._read_frames, daemon=True, name="dxgi-frame-reader")
+        self._reader.start()
 
-        if camera_factory is not None:
-            self._camera = camera_factory()  # type: ignore[operator]
-        else:
-            if sys.platform != "win32":
-                raise CaptureError(
-                    "WindowsDesktopCaptureSource requires Windows (win32); use OfflineFrameSource on macOS/Linux"
-                )
-            try:
-                import dxcam  # type: ignore[import-not-found]
-            except ImportError as exc:
-                raise CaptureError("dxcam is not installed in the Windows environment") from exc
-            self._camera = dxcam.create()
+    def _read_frames(self) -> None:
+        import cv2
+
+        previous_ts = 0.0
+        counter = itertools.count(1)
+        try:
+            while not self._closing.is_set():
+                result = self._camera.get_latest_frame(with_timestamp=True)
+                if result is None:
+                    if not self._closing.is_set():
+                        raise CaptureError("DXGI capture stopped")
+                    break
+                frame, timestamp_s = result
+                now_qpc_s = time.perf_counter()
+                now_mono_ms = self._clock.now_mono_ms()
+                if not math.isfinite(timestamp_s) or not 0 < timestamp_s <= now_qpc_s:
+                    raise CaptureError("Invalid DXGI timestamp")
+                if timestamp_s < previous_ts:
+                    raise CaptureError("DXGI timestamp went backwards")
+                if timestamp_s == previous_ts:
+                    continue
+                previous_ts = timestamp_s
+                # Monotonic and perf_counter can have distinct origins on Python 3.11.
+                captured_ms = math.floor(now_mono_ms - (now_qpc_s - timestamp_s) * 1000)
+                if captured_ms < 0:
+                    raise CaptureError("DXGI timestamp outside the current clock domain")
+                height, width = frame.shape[:2]
+                ok, encoded = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                if not ok:
+                    raise CaptureError("DXGI frame could not be PNG encoded")
+                raw = encoded.tobytes()
+                frame_id = f"win_frame_{next(counter)}"
+                with self._lock:
+                    self._latest = CapturedFrame(
+                        frame_id, f"os_screen://{self._backend}/{frame_id}", captured_ms,
+                        width, height, self._backend,
+                        content_sha256=hashlib.sha256(raw).hexdigest(), raw_bytes=raw,
+                    )
+        except Exception as exc:
+            with self._lock:
+                self._failure = f"{type(exc).__name__}: {exc}"
 
     def next_frame(self) -> Optional[CapturedFrame]:
-        now = self._clock.now_mono_ms()
-        frame = self._camera.grab()
-        if frame is None:
-            return CapturedFrame(
-                frame_id=f"win_frame_{next(self._counter)}",
-                frame_ref="memory://empty",
-                captured_mono_ms=self._last_fresh_mono_ms if self._last_fresh_mono_ms is not None else now,
-                width=self._client_size[0],
-                height=self._client_size[1],
-                backend=self._backend,
-                is_duplicate_frame=True,
-                backend_healthy=False,
-            )
+        from dataclasses import replace
 
-        raw = frame.tobytes() if hasattr(frame, "tobytes") else bytes(frame)
-        digest = hashlib.sha256(raw).hexdigest()
-        is_dup = digest == self._last_hash
-        if is_dup and self._last_fresh_mono_ms is not None:
-            captured_mono = self._last_fresh_mono_ms
-        else:
-            captured_mono = now
-            self._last_hash = digest
-            self._last_fresh_mono_ms = now
+        with self._lock:
+            if self._failure is not None:
+                raise CaptureError(self._failure)
+            frame = self._latest
+            if frame is None or self._closing.is_set():
+                return None
+            duplicate = frame.frame_id == self._last_polled
+            self._last_polled = frame.frame_id
+            return replace(frame, is_duplicate_frame=duplicate) if duplicate else frame
 
-        return CapturedFrame(
-            frame_id=f"win_frame_{next(self._counter)}",
-            frame_ref=f"os_screen://{self._backend}/{now}",
-            captured_mono_ms=captured_mono,
-            width=self._client_size[0],
-            height=self._client_size[1],
-            backend=self._backend,
-            is_duplicate_frame=is_dup,
-            backend_healthy=True,
-            content_sha256=digest,
-            raw_bytes=raw,
-        )
+    def close(self) -> None:
+        if not self._closing.is_set():
+            self._closing.set()
+            self._camera.release()
+            self._reader.join(timeout=1.0)
+
+    def __enter__(self) -> WindowsDesktopCaptureSource:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()

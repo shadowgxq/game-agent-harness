@@ -315,8 +315,12 @@ def test_matrix_7_cancel_error_and_evidence_write_failure_never_block_release() 
     )
     assert ev.release_status == ReleaseStatus.API_ACCEPTED
     assert fake_input.held_controls == {}
+    # Arbitrary cancellation is genuinely off the stop path. Only diagnostics
+    # explicitly join it; the immutable returned event need not include errors
+    # which happen later on that background thread.
+    assert guard.wait_for_cancellations(timeout_s=1.0)
     assert call_order == ["cancel_attempted"]
-    assert any("cancel_error" in err for err in ev.post_stop_errors)
+    assert any("cancel_error" in err for err in guard.events[-1].post_stop_errors)
     # Evidence write is deferred (async), not on the stop critical path
     assert guard.pending_evidence_count == 1
     ev_errors = guard.flush_async_evidence()

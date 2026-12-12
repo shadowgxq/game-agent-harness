@@ -82,7 +82,7 @@ def test_llama_cpp_worker_client_parses_choice_and_never_logs_base64(tmp_path: P
 
     def stub_transport(_url, _headers, payload, _timeout):
         captured.append(payload)
-        return {"choices": [{"message": {"content": '{"choice":"a"}'}}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": '{"choice":"a"}'}}]}
 
     worker = LlamaCppWorkerClient(
         frame_root=tmp_path,
@@ -116,9 +116,21 @@ def test_llama_cpp_worker_client_parses_choice_and_never_logs_base64(tmp_path: P
     # Out-of-snapshot choice raises WorkerError
     bad_worker = LlamaCppWorkerClient(
         frame_root=tmp_path,
-        transport=lambda _u, _h, _p, _t: {"choices": [{"message": {"content": '{"choice":"z"}'}}]},
+        transport=lambda _u, _h, _p, _t: {"choices": [{"finish_reason": "stop", "message": {"content": '{"choice":"z"}'}}]},
     )
     with pytest.raises(WorkerError, match="not in snapshot"):
         bad_worker.select_choice(observation=obs, plan=plan, snapshot=snap, now_mono_ms=1010)
 
+    truncated = LlamaCppWorkerClient(
+        frame_root=tmp_path,
+        transport=lambda *_: {"choices": [{"finish_reason": "length", "message": {"content": '{"choice":"a"}'}}]},
+    )
+    with pytest.raises(WorkerError):
+        truncated.select_choice(observation=obs, plan=plan, snapshot=snap, now_mono_ms=1010)
+    with pytest.raises(WorkerError, match="loopback"):
+        LlamaCppWorkerClient(url="http://local.example/v1/chat/completions")
+    with pytest.raises(WorkerError, match="readable"):
+        worker.select_choice(observation=Observation("obs_1", "sess_1", 1000, "missing.png"),
+                             plan=plan, snapshot=snap, now_mono_ms=1010)
+    assert len(captured) == 1
     assert scrub_sensitive_data({"token": "abc"})["token"] == "[REDACTED]"

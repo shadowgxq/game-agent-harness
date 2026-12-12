@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import queue
 import sys
+import time
+
+import cv2
+import numpy as np
 
 import pytest
 
@@ -33,7 +38,8 @@ def test_offline_frame_source_preserves_original_timestamp_on_duplicate(tmp_path
     src = OfflineFrameSource(
         entries=(
             OfflineFrameEntry("f1.bin", pts_ms=0),
-            OfflineFrameEntry("f2.bin", pts_ms=200),
+            OfflineFrameEntry("f2.bin", pts_ms=200, is_duplicate_frame=True),
+            OfflineFrameEntry("f1.bin", pts_ms=225),
             OfflineFrameEntry("f3.bin", pts_ms=250),
         ),
         root_dir=tmp_path,
@@ -42,11 +48,13 @@ def test_offline_frame_source_preserves_original_timestamp_on_duplicate(tmp_path
     fr1 = src.next_frame()
     fr2 = src.next_frame()
     fr3 = src.next_frame()
-    assert fr1 is not None and fr2 is not None and fr3 is not None
+    fr4 = src.next_frame()
+    assert fr1 is not None and fr2 is not None and fr3 is not None and fr4 is not None
     assert fr1.captured_mono_ms == 1000 and fr1.is_duplicate_frame is False
-    # Duplicate frame must NOT be re-stamped to 1200!
     assert fr2.captured_mono_ms == 1000 and fr2.is_duplicate_frame is True
-    assert fr3.captured_mono_ms == 1250 and fr3.is_duplicate_frame is False
+    assert fr3.captured_mono_ms == 1225 and fr3.is_duplicate_frame is False
+    assert fr3.content_sha256 == fr1.content_sha256
+    assert fr4.captured_mono_ms == 1250 and fr4.is_duplicate_frame is False
     assert src.next_frame() is None
 
 
@@ -56,22 +64,44 @@ def test_windows_capture_source_rejects_non_win32_and_handles_mock_camera() -> N
         with pytest.raises(CaptureError, match="requires Windows"):
             WindowsDesktopCaptureSource(clock)
 
-    frames = [b"pix1", b"pix1", None]
-
     class _MockCam:
-        def grab(self):
-            return frames.pop(0)
+        frames = queue.Queue()
+        released = False
 
-    src = WindowsDesktopCaptureSource(clock, camera_factory=_MockCam)
-    f1 = src.next_frame()
-    clock.advance(150)
-    f2 = src.next_frame()
-    clock.advance(50)
-    f3 = src.next_frame()
-    assert f1 is not None and f2 is not None and f3 is not None
-    assert f1.captured_mono_ms == 500 and f1.backend_healthy is True
-    assert f2.captured_mono_ms == 500 and f2.is_duplicate_frame is True
-    assert f3.backend_healthy is False
+        def start(self, **kwargs):
+            assert kwargs["video_mode"] is False
+
+        def get_latest_frame(self, *, with_timestamp):
+            assert with_timestamp
+            return self.frames.get(timeout=3)
+
+        def release(self):
+            self.released = True
+            self.frames.put(None)
+
+    camera = _MockCam()
+    with WindowsDesktopCaptureSource(clock, camera_factory=lambda: camera) as src:
+        assert src.next_frame() is None
+        bgr = np.full((3, 7, 3), (25, 75, 165), dtype=np.uint8)
+        source_timestamp = time.perf_counter() - 0.04
+        camera.frames.put((bgr, source_timestamp))
+        limit = time.perf_counter() + 2
+        f1 = src.next_frame()
+        while f1 is None and time.perf_counter() < limit:
+            time.sleep(0.005)
+            f1 = src.next_frame()
+        assert f1 is not None and 0 <= f1.captured_mono_ms <= 460
+        assert (f1.width, f1.height) == (7, 3)
+        assert np.array_equal(cv2.imdecode(np.frombuffer(f1.raw_bytes, np.uint8), cv2.IMREAD_COLOR), bgr)
+        clock.advance(150)
+        camera.frames.put((bgr, source_timestamp))
+        f2 = src.next_frame()
+        assert f2 is not None and f2.is_duplicate_frame
+        assert f2.frame_id == f1.frame_id and f2.captured_mono_ms == f1.captured_mono_ms
+    assert src.next_frame() is None and camera.released
+
+    with pytest.raises(CaptureError, match="not implemented"):
+        WindowsDesktopCaptureSource(clock, backend="windows_graphics_capture", camera_factory=_MockCam)
 
 
 def test_scene_perception_and_template_risk_detector(tmp_path: Path) -> None:

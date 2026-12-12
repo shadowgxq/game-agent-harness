@@ -64,10 +64,14 @@ def test_per_key_and_global_rolling_minute_rate_limits() -> None:
     with pytest.raises(InputRejectedError, match="rate_limit_global"):
         svc.press("space", press_id="ps_0", session_id="s1", guard_epoch=1, expires_mono_ms=clock.now_mono_ms() + 100)
 
-    # After 60 seconds elapse, rolling window clears and press succeeds again
+    # The rate window clears after 60s, but an expired permission must NOT
+    # resurrect in the same epoch just because a new heartbeat arrives.
     clock.advance(60_001)
-    _grant(svc, clock, "obs_after_window")
-    svc.press("right", press_id="pr_fresh", session_id="s1", guard_epoch=1, expires_mono_ms=clock.now_mono_ms() + 100)
+    with pytest.raises(InputRejectedError, match="Stale guard_epoch"):
+        _grant(svc, clock, "obs_after_window")
+    fresh = Observation("obs_rearmed", "s1", clock.now_mono_ms(), "fresh.png")
+    svc.grant_or_renew_lease(session_id="s1", guard_epoch=2, observation=fresh, max_observation_age_ms=100)
+    svc.press("right", press_id="pr_fresh", session_id="s1", guard_epoch=2, expires_mono_ms=clock.now_mono_ms() + 100)
     assert "right" in svc.held_controls
 
 

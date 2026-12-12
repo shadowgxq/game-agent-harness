@@ -1,59 +1,41 @@
-"""V3.0 Runtime scheduler, pluggable Manager/Worker/Executor interfaces, and fixture loop."""
+"""Feedback-driven short-skill runtime with fail-closed input boundaries."""
 
 from __future__ import annotations
 
+import copy
 import itertools
 from dataclasses import dataclass
+import threading
 from typing import Any, Callable, Optional, Protocol, Sequence, runtime_checkable
 
 from game_agent_harness.clock import Clock
 from game_agent_harness.config import RuntimeConfig
 from game_agent_harness.contracts import (
-    CandidateOption,
-    CandidateSnapshot,
-    Choice,
-    GuardState,
-    Observation,
-    Plan,
-    SkillResult,
-    SkillStatus,
+    CandidateOption, CandidateSnapshot, Choice, GuardState, Observation, Plan,
+    ReleaseStatus, SkillResult, SkillStatus,
 )
 from game_agent_harness.input_service import InputBackend, InputRejectedError
-from game_agent_harness.risk_guard import RiskEvent, RiskGuard, VisibleAlert
+from game_agent_harness.risk_guard import GuardTransitionError, RiskEvent, RiskGuard, VisibleAlert
 
 
 @runtime_checkable
 class ManagerClient(Protocol):
-    """Pluggable stage-level Manager (fixture by default; cloud provider in Batch 3)."""
-
     def create_plan(
-        self,
-        *,
-        session_id: str,
-        plan_generation: int,
-        guard_epoch: int,
-        observation: Observation,
-        goal_hint: str,
-        now_mono_ms: int,
+        self, *, session_id: str, plan_generation: int, guard_epoch: int,
+        observation: Observation, goal_hint: str, now_mono_ms: int,
     ) -> Plan: ...
 
 
 @runtime_checkable
 class WorkerClient(Protocol):
-    """Pluggable short-skill selector returning a Choice for a CandidateSnapshot."""
-
     def select_choice(
-        self,
-        *,
-        observation: Observation,
-        plan: Plan,
-        snapshot: CandidateSnapshot,
-        now_mono_ms: int,
+        self, *, observation: Observation, plan: Plan, snapshot: CandidateSnapshot,
+        now_mono_ms: int, image_bytes: Optional[bytes] = None,
     ) -> Choice: ...
 
 
 class FixtureManager:
-    """Deterministic zero-network Manager for V3.0 baseline and offline tests."""
+    """Deterministic zero-network Manager for offline tests."""
 
     def __init__(self, default_goal: str = "到达目标平台并站稳", plan_ttl_ms: int = 30_000) -> None:
         self._default_goal = default_goal
@@ -61,36 +43,23 @@ class FixtureManager:
         self._counter = itertools.count(1)
 
     def create_plan(
-        self,
-        *,
-        session_id: str,
-        plan_generation: int,
-        guard_epoch: int,
-        observation: Observation,
-        goal_hint: str,
-        now_mono_ms: int,
+        self, *, session_id: str, plan_generation: int, guard_epoch: int,
+        observation: Observation, goal_hint: str, now_mono_ms: int,
     ) -> Plan:
         goal = goal_hint.strip() or self._default_goal
         return Plan(
-            plan_id=f"fixture_plan_{next(self._counter)}",
-            session_id=session_id,
-            plan_generation=plan_generation,
-            guard_epoch=guard_epoch,
-            goal=goal,
-            created_mono_ms=now_mono_ms,
-            expires_mono_ms=now_mono_ms + self._plan_ttl_ms,
-            provider="fixture",
-            model=None,
-            subgoals=(goal,),
+            plan_id=f"fixture_plan_{next(self._counter)}", session_id=session_id,
+            plan_generation=plan_generation, guard_epoch=guard_epoch, goal=goal,
+            created_mono_ms=now_mono_ms, expires_mono_ms=now_mono_ms + self._plan_ttl_ms,
+            provider="fixture", model=None, subgoals=(goal,),
         )
 
 
 class RuleWorker:
-    """Deterministic rule-based Worker stub for offline harness testing."""
+    """Deterministic rule-based Worker stub; never produces raw OS events."""
 
     def __init__(
-        self,
-        selector: Optional[Callable[[Observation, Plan, CandidateSnapshot], str]] = None,
+        self, selector: Optional[Callable[[Observation, Plan, CandidateSnapshot], str]] = None,
         choice_ttl_ms: int = 900,
     ) -> None:
         self._selector = selector
@@ -98,37 +67,27 @@ class RuleWorker:
         self._counter = itertools.count(1)
 
     def select_choice(
-        self,
-        *,
-        observation: Observation,
-        plan: Plan,
-        snapshot: CandidateSnapshot,
-        now_mono_ms: int,
+        self, *, observation: Observation, plan: Plan, snapshot: CandidateSnapshot,
+        now_mono_ms: int, image_bytes: Optional[bytes] = None,
     ) -> Choice:
         if self._selector is not None:
             selected_id = self._selector(observation, plan, snapshot)
         else:
-            # Prefer first non-wait/ask/stop option, else first option.
             passive = {"wait_and_observe", "request_review", "stop"}
             active = [o for o in snapshot.options if o.skill not in passive]
             selected_id = active[0].id if active else snapshot.options[0].id
         return Choice(
-            choice_id=f"choice_{next(self._counter)}",
-            session_id=snapshot.session_id,
-            guard_epoch=snapshot.guard_epoch,
-            plan_generation=plan.plan_generation,
-            candidate_set_id=snapshot.candidate_set_id,
-            observation_id=observation.observation_id,
-            choice=selected_id,
-            created_mono_ms=now_mono_ms,
-            expires_mono_ms=now_mono_ms + self._choice_ttl_ms,
-            source="rule_worker_stub",
+            choice_id=f"choice_{next(self._counter)}", session_id=snapshot.session_id,
+            guard_epoch=snapshot.guard_epoch, plan_generation=plan.plan_generation,
+            candidate_set_id=snapshot.candidate_set_id, observation_id=observation.observation_id,
+            choice=selected_id, created_mono_ms=now_mono_ms,
+            expires_mono_ms=now_mono_ms + self._choice_ttl_ms, source="rule_worker_stub",
         )
 
 
 @dataclass
 class ActiveSkillExecution:
-    """Tracks the single active short skill in flight (max_active_skills=1)."""
+    """One active pulse, optionally followed by visible target verification."""
 
     action_id: str
     session_id: str
@@ -140,51 +99,66 @@ class ActiveSkillExecution:
     expires_mono_ms: int
     held_control_id: Optional[str] = None
     press_id: Optional[str] = None
+    origin_observation_id: str = ""
+    origin_captured_mono_ms: int = 0
+    input_completed: bool = False
+    release_status: Optional[ReleaseStatus] = None
+    feedback_deadline_mono_ms: int = 0
+    target_samples: int = 0
+    target_since_mono_ms: Optional[int] = None
+    last_feedback_captured_mono_ms: int = -1
 
 
 @dataclass(frozen=True)
 class RejectionRecord:
-    """Recorded whenever a stale/invalid Plan or Choice is rejected."""
-
     mono_ms: int
-    item_type: str  # "plan" or "choice"
+    item_type: str
     reason: str
     item_guard_epoch: int
     current_guard_epoch: int
 
 
 class AgentRuntime:
-    """V3.0 Runtime coordinating RiskGuard, Manager, Worker, and InputBackend."""
+    """Coordinates immutable choices, short inputs, and observable outcomes.
+
+    Worker/Manager calls never run under the runtime state lock. A separate
+    input-service watchdog covers those blocking calls. Every input is checked
+    again AFTER the Worker returns, against the original observation timestamp,
+    current epoch, plan, snapshot, focus, and choice deadline. An action ID has
+    at most one terminal result, including stop/release-failure paths.
+    """
+
+    _ACTIVE_SKILLS = frozenset({"traverse_edge", "move_short", "jump_short"})
+    _PASSIVE_SKILLS = frozenset({"wait_and_observe", "request_review", "stop"})
 
     def __init__(
-        self,
-        config: RuntimeConfig,
-        clock: Clock,
-        guard: RiskGuard,
-        input_service: InputBackend,
-        manager: Optional[ManagerClient] = None,
-        worker: Optional[WorkerClient] = None,
+        self, config: RuntimeConfig, clock: Clock, guard: RiskGuard, input_service: InputBackend,
+        manager: Optional[ManagerClient] = None, worker: Optional[WorkerClient] = None,
         session_id: str = "session_default",
     ) -> None:
         self._config = config
         self._clock = clock
         self._guard = guard
         self._input = input_service
-        self._manager: ManagerClient = manager or FixtureManager()
-        self._worker: WorkerClient = worker or RuleWorker()
+        self._manager = manager or FixtureManager()
+        self._worker = worker or RuleWorker()
         self._session_id = session_id
-
-        self._plan_generation: int = 0
+        self._lock = threading.RLock()
+        self._step_lock = threading.Lock()
+        self._plan_generation = 0
+        self._accepted_plan_generation = 0
         self._active_plan: Optional[Plan] = None
         self._active_snapshot: Optional[CandidateSnapshot] = None
+        self._snapshot_capture_ms: Optional[int] = None
         self._pending_choice: Optional[Choice] = None
+        self._pending_snapshot: Optional[CandidateSnapshot] = None
         self._active_skill: Optional[ActiveSkillExecution] = None
-
+        self._consumed_snapshot_ids: set[str] = set()
+        self._terminal_action_ids: set[str] = set()
         self._edge_failure_counts: dict[str, int] = {}
         self._blocked_edges: set[str] = set()
         self._results: list[SkillResult] = []
         self._rejections: list[RejectionRecord] = []
-
         self._action_counter = itertools.count(1)
         self._result_counter = itertools.count(1)
         self._snapshot_counter = itertools.count(1)
@@ -193,349 +167,523 @@ class AgentRuntime:
     def session_id(self) -> str:
         return self._session_id
 
+    def _sync_guard_state(self) -> None:
+        if self._guard.state not in (GuardState.ARMED, GuardState.RUNNING) or (
+            self._active_plan is not None and self._active_plan.guard_epoch != self._guard.guard_epoch
+        ):
+            self._invalidate_in_flight()
+
     @property
     def active_plan(self) -> Optional[Plan]:
-        return self._active_plan
+        with self._lock:
+            self._sync_guard_state()
+            return self._active_plan
 
     @property
     def active_skill(self) -> Optional[ActiveSkillExecution]:
-        return self._active_skill
+        with self._lock:
+            self._sync_guard_state()
+            return copy.deepcopy(self._active_skill)
 
     @property
     def pending_choice(self) -> Optional[Choice]:
-        return self._pending_choice
+        with self._lock:
+            self._sync_guard_state()
+            return self._pending_choice
 
     @property
     def blocked_edges(self) -> frozenset[str]:
-        return frozenset(self._blocked_edges)
+        with self._lock:
+            return frozenset(self._blocked_edges)
 
     @property
     def results(self) -> tuple[SkillResult, ...]:
-        return tuple(self._results)
+        with self._lock:
+            self._sync_guard_state()
+            return tuple(copy.deepcopy(self._results))
 
     @property
     def rejections(self) -> tuple[RejectionRecord, ...]:
-        return tuple(self._rejections)
+        with self._lock:
+            return tuple(self._rejections)
 
-    def _invalidate_in_flight(self) -> None:
-        """Clear pending choices, snapshots, plans, and active skill on stop/pause."""
-        now = self._clock.now_mono_ms()
-        if self._active_skill is not None:
-            skill = self._active_skill
-            self._active_skill = None
-            self._results.append(
-                SkillResult(
-                    result_id=f"res_{next(self._result_counter)}",
-                    session_id=skill.session_id,
-                    guard_epoch=skill.guard_epoch,
-                    plan_generation=skill.plan_generation,
-                    candidate_set_id=skill.candidate_set_id,
-                    action_id=skill.action_id,
-                    skill=skill.option.skill,
-                    status=SkillStatus.ABORTED_RISK,
-                    started_mono_ms=skill.started_mono_ms,
-                    ended_mono_ms=now,
-                    evidence={"reason": "guard_stop"},
+    def _record_terminal(
+        self, skill: ActiveSkillExecution, status: SkillStatus, evidence: dict[str, Any],
+        release_status: Optional[ReleaseStatus] = None,
+    ) -> None:
+        if skill.action_id in self._terminal_action_ids:
+            return
+        self._terminal_action_ids.add(skill.action_id)
+        self._results.append(SkillResult(
+            result_id=f"res_{next(self._result_counter)}", session_id=skill.session_id,
+            guard_epoch=skill.guard_epoch, plan_generation=skill.plan_generation,
+            candidate_set_id=skill.candidate_set_id, action_id=skill.action_id,
+            skill=skill.option.skill, status=status, started_mono_ms=skill.started_mono_ms,
+            ended_mono_ms=self._clock.now_mono_ms(), evidence=copy.deepcopy(evidence),
+            release_status=release_status,
+        ))
+
+    def _invalidate_in_flight(
+        self, *, status: SkillStatus = SkillStatus.ABORTED_RISK, reason: str = "guard_stop",
+        release_status: Optional[ReleaseStatus] = None, stopped_epoch: Optional[int] = None,
+    ) -> None:
+        with self._lock:
+            # A stop completion can race manual rearm. Never erase an object
+            # created in a newer authorized generation, even if this cleanup
+            # was delayed behind a different controller thread.
+            def invalidated(item) -> bool:
+                return item is not None and (stopped_epoch is None or item.guard_epoch <= stopped_epoch)
+
+            if release_status is None and self._guard.events:
+                release_status = self._guard.events[-1].release_status
+            if invalidated(self._active_skill):
+                skill, self._active_skill = self._active_skill, None
+                self._record_terminal(skill, status, {
+                    "reason": reason, "success_scope": "none", "game_outcome_confirmed": False,
+                }, release_status)
+            if invalidated(self._pending_choice):
+                self._pending_choice = None
+            if invalidated(self._pending_snapshot):
+                self._pending_snapshot = None
+            if invalidated(self._active_snapshot):
+                self._active_snapshot = None
+            if self._active_snapshot is None and self._pending_snapshot is None:
+                self._snapshot_capture_ms = None
+            if invalidated(self._active_plan):
+                self._active_plan = None
+
+    @staticmethod
+    def _deferred_cancellation(callback: Optional[Callable[[], None]]):
+        """Let the Guard start a daemon, but keep arbitrary code behind cleanup.
+
+        No background task mutates runtime execution state. In particular, a
+        delayed cancellation cannot erase a plan accepted after manual rearm.
+        """
+        ready = threading.Event()
+        if callback is None:
+            return None, ready
+
+        def cancel() -> None:
+            ready.wait()
+            callback()
+        return cancel, ready
+
+    def _evaluate_guard_tick(
+        self, observation: Observation, *, window_focused: bool, emergency_stop: bool = False,
+        visible_alerts: Sequence[VisibleAlert] = (), cancel_callback: Optional[Callable[[], None]] = None,
+        evidence_callback: Optional[Callable[[RiskEvent], None]] = None,
+    ) -> Optional[RiskEvent]:
+        cancel, ready = self._deferred_cancellation(cancel_callback)
+        try:
+            event = self._guard.evaluate_tick(
+                observation, window_focused=window_focused, emergency_stop=emergency_stop,
+                visible_alerts=visible_alerts, cancel_callback=cancel, evidence_callback=evidence_callback,
+            )
+            if event is not None:
+                self._invalidate_in_flight(
+                    reason=event.kind, release_status=event.release_status, stopped_epoch=event.guard_epoch,
                 )
-            )
-        self._pending_choice = None
-        self._active_snapshot = None
-        self._active_plan = None
+            return event
+        finally:
+            ready.set()
 
-    def request_plan(self, observation: Observation, goal_hint: str = "") -> Plan:
-        """Ask Manager for a fresh plan under the current guard_epoch."""
-        self._plan_generation += 1
-        plan = self._manager.create_plan(
-            session_id=self._session_id,
-            plan_generation=self._plan_generation,
-            guard_epoch=self._guard.guard_epoch,
-            observation=observation,
-            goal_hint=goal_hint,
-            now_mono_ms=self._clock.now_mono_ms(),
-        )
-        return plan
-
-    def accept_plan(self, plan: Plan) -> bool:
-        """Validate and install a Plan; rejects stale guard_epoch or expired plans."""
-        now = self._clock.now_mono_ms()
-        if self._guard.state not in (GuardState.ARMED, GuardState.RUNNING):
-            self._rejections.append(
-                RejectionRecord(now, "plan", f"guard_state:{self._guard.state.value}", plan.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if plan.session_id != self._session_id:
-            self._rejections.append(
-                RejectionRecord(now, "plan", "session_mismatch", plan.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if plan.guard_epoch != self._guard.guard_epoch:
-            self._rejections.append(
-                RejectionRecord(now, "plan", "stale_guard_epoch", plan.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if plan.is_expired(now):
-            self._rejections.append(
-                RejectionRecord(now, "plan", "plan_expired", plan.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-
-        self._active_plan = plan
-        self._pending_choice = None
-        self._active_snapshot = None
-        if self._guard.state == GuardState.ARMED:
-            self._guard.start_running(plan)
-        return True
-
-    def build_candidate_snapshot(
-        self,
-        observation: Observation,
-        options: Sequence[CandidateOption],
-    ) -> CandidateSnapshot:
-        """Filter out blocked edges and freeze a CandidateSnapshot for the current epoch."""
-        filtered: list[CandidateOption] = []
-        for opt in options:
-            edge_id = opt.args.get("edge_id")
-            if isinstance(edge_id, str) and edge_id in self._blocked_edges:
-                continue
-            filtered.append(opt)
-        if not filtered:
-            filtered.append(
-                CandidateOption(
-                    id="wait",
-                    skill="wait_and_observe",
-                    args={},
-                    description="无可用已验证路线，松键并等待可靠新画面",
-                )
-            )
-        snapshot = CandidateSnapshot(
-            candidate_set_id=f"cs_{next(self._snapshot_counter)}",
-            session_id=self._session_id,
-            guard_epoch=self._guard.guard_epoch,
-            observation_id=observation.observation_id,
-            created_mono_ms=self._clock.now_mono_ms(),
-            options=tuple(filtered),
-            max_candidate_options=self._config.runtime["max_candidate_options"],
-        )
-        self._active_snapshot = snapshot
-        return snapshot
-
-    def accept_choice(self, choice: Choice, snapshot: CandidateSnapshot) -> bool:
-        """Validate a Worker Choice; rejects stale guard_epoch, expired, or mismatched replies."""
-        now = self._clock.now_mono_ms()
-        if self._guard.state != GuardState.RUNNING or not self._guard.permission_granted:
-            self._rejections.append(
-                RejectionRecord(now, "choice", f"guard_not_running:{self._guard.state.value}", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if self._active_plan is None:
-            self._rejections.append(
-                RejectionRecord(now, "choice", "no_active_plan", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if choice.session_id != self._session_id:
-            self._rejections.append(
-                RejectionRecord(now, "choice", "session_mismatch", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if choice.guard_epoch != self._guard.guard_epoch:
-            self._rejections.append(
-                RejectionRecord(now, "choice", "stale_guard_epoch", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if choice.plan_generation != self._active_plan.plan_generation:
-            self._rejections.append(
-                RejectionRecord(now, "choice", "stale_plan_generation", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if choice.candidate_set_id != snapshot.candidate_set_id:
-            self._rejections.append(
-                RejectionRecord(now, "choice", "candidate_set_mismatch", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if choice.is_expired(now):
-            self._rejections.append(
-                RejectionRecord(now, "choice", "choice_expired", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if snapshot.get(choice.choice) is None:
-            self._rejections.append(
-                RejectionRecord(now, "choice", "choice_not_in_snapshot", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-        if self._pending_choice is not None or self._active_skill is not None:
-            # Enforce max_pending_choices=1 and max_active_skills=1
-            self._rejections.append(
-                RejectionRecord(now, "choice", "busy_active_or_pending", choice.guard_epoch, self._guard.guard_epoch)
-            )
-            return False
-
-        self._pending_choice = choice
-        return True
-
-    def step(
-        self,
-        observation: Observation,
-        *,
-        candidate_options: Sequence[CandidateOption],
-        window_focused: bool = True,
-        emergency_stop: bool = False,
-        visible_alerts: Sequence[VisibleAlert] = (),
+    def _stop(
+        self, kind: str, *, observation: Optional[Observation] = None, detail: str = "",
         cancel_callback: Optional[Callable[[], None]] = None,
         evidence_callback: Optional[Callable[[RiskEvent], None]] = None,
-        skill_duration_ms: int = 120,
-    ) -> Optional[RiskEvent]:
-        """Execute one controlled runtime tick: Guard -> Lease -> Choice -> Short Skill."""
-        def _combined_cancel() -> None:
-            self._invalidate_in_flight()
-            if cancel_callback is not None:
-                cancel_callback()
+        force_stop_session: bool = False, status: SkillStatus = SkillStatus.ABORTED_RISK,
+    ) -> RiskEvent:
+        cancel, ready = self._deferred_cancellation(cancel_callback)
+        try:
+            event = self._guard.trigger_stop(
+                kind, observation=observation, detail=detail, force_stop_session=force_stop_session,
+                cancel_callback=cancel, evidence_callback=evidence_callback,
+            )
+            self._invalidate_in_flight(
+                status=status, reason=kind, release_status=event.release_status, stopped_epoch=event.guard_epoch,
+            )
+            return event
+        finally:
+            ready.set()
 
-        risk_event = self._guard.evaluate_tick(
-            observation,
-            window_focused=window_focused,
-            emergency_stop=emergency_stop,
-            visible_alerts=visible_alerts,
-            cancel_callback=_combined_cancel,
-            evidence_callback=evidence_callback,
+    def stop_session(
+        self, kind: str = "session_complete", *, observation: Optional[Observation] = None,
+        cancel_callback: Optional[Callable[[], None]] = None,
+        evidence_callback: Optional[Callable[[RiskEvent], None]] = None, detail: str = "",
+    ) -> RiskEvent:
+        """Orderly stop: Guard revoke/release FIRST, then synchronous invalidation.
+
+        This is suitable for a CLI finally block. It does not wait for arbitrary
+        cancellation or evidence I/O and cannot protect against process death.
+        """
+        return self._stop(
+            kind, observation=observation, detail=detail, force_stop_session=True,
+            cancel_callback=cancel_callback, evidence_callback=evidence_callback,
         )
-        if risk_event is not None:
-            self._invalidate_in_flight()
-            return risk_event
 
-        if self._guard.state != GuardState.RUNNING or self._active_plan is None:
+    def request_plan(self, observation: Observation, goal_hint: str = "") -> Plan:
+        with self._lock:
+            self._sync_guard_state()
+            self._plan_generation += 1
+            generation = self._plan_generation
+            epoch = self._guard.guard_epoch
+        return self._manager.create_plan(
+            session_id=self._session_id, plan_generation=generation, guard_epoch=epoch,
+            observation=copy.deepcopy(observation), goal_hint=goal_hint,
+            now_mono_ms=self._clock.now_mono_ms(),
+        )
+
+    def _reject(self, item_type: str, reason: str, epoch: int) -> bool:
+        self._rejections.append(RejectionRecord(
+            self._clock.now_mono_ms(), item_type, reason, epoch, self._guard.guard_epoch,
+        ))
+        return False
+
+    def accept_plan(self, plan: Plan) -> bool:
+        with self._lock:
+            self._sync_guard_state()
+            now = self._clock.now_mono_ms()
+            if self._guard.state not in (GuardState.ARMED, GuardState.RUNNING):
+                return self._reject("plan", f"guard_state:{self._guard.state.value}", plan.guard_epoch)
+            if plan.session_id != self._session_id:
+                return self._reject("plan", "session_mismatch", plan.guard_epoch)
+            if plan.guard_epoch != self._guard.guard_epoch:
+                return self._reject("plan", "stale_guard_epoch", plan.guard_epoch)
+            if now >= plan.expires_mono_ms or plan.created_mono_ms > now:
+                return self._reject("plan", "plan_expired_or_future", plan.guard_epoch)
+            if plan.plan_generation != self._plan_generation or plan.plan_generation <= self._accepted_plan_generation:
+                return self._reject("plan", "stale_or_unrequested_plan_generation", plan.guard_epoch)
+            if self._active_skill is not None:
+                # Never silently orphan an existing press/terminal result when
+                # a newer Manager reply arrives. Finish/cancel it explicitly.
+                return self._reject("plan", "busy_active_skill", plan.guard_epoch)
+            if self._guard.state == GuardState.ARMED:
+                try:
+                    self._guard.start_running(plan)
+                except GuardTransitionError:
+                    return self._reject("plan", "guard_transition_rejected", plan.guard_epoch)
+            self._accepted_plan_generation = plan.plan_generation
+            self._active_plan = plan
+            self._pending_choice = None
+            self._pending_snapshot = None
+            self._active_snapshot = None
+            self._snapshot_capture_ms = None
+            return True
+
+    def build_candidate_snapshot(
+        self, observation: Observation, options: Sequence[CandidateOption],
+    ) -> CandidateSnapshot:
+        with self._lock:
+            age = self._clock.now_mono_ms() - observation.captured_mono_ms
+            if (observation.session_id != self._session_id or not observation.capture_backend_healthy
+                    or not 0 <= age <= self._config.runtime["max_observation_age_ms"]):
+                raise ValueError("Candidate snapshot requires a fresh healthy observation in this session")
+            filtered = [copy.deepcopy(option) for option in options
+                        if option.args.get("edge_id") not in self._blocked_edges]
+            if not filtered:
+                filtered = [CandidateOption("wait", "wait_and_observe", {}, "无可用已验证路线，松键并等待可靠新画面")]
+            snapshot = CandidateSnapshot(
+                candidate_set_id=f"cs_{next(self._snapshot_counter)}", session_id=self._session_id,
+                guard_epoch=self._guard.guard_epoch, observation_id=observation.observation_id,
+                created_mono_ms=self._clock.now_mono_ms(), options=tuple(filtered),
+                max_candidate_options=self._config.runtime["max_candidate_options"],
+            )
+            # Keep a private copy; frozen dataclasses alone do not freeze args.
+            self._active_snapshot = copy.deepcopy(snapshot)
+            self._snapshot_capture_ms = observation.captured_mono_ms
+            return snapshot
+
+    def accept_choice(self, choice: Choice, snapshot: CandidateSnapshot) -> bool:
+        with self._lock:
+            self._sync_guard_state()
+            now = self._clock.now_mono_ms()
+            if self._guard.state != GuardState.RUNNING or not self._guard.permission_granted:
+                return self._reject("choice", f"guard_not_running:{self._guard.state.value}", choice.guard_epoch)
+            plan = self._active_plan
+            if plan is None:
+                return self._reject("choice", "no_active_plan", choice.guard_epoch)
+            if choice.session_id != self._session_id or snapshot.session_id != self._session_id:
+                return self._reject("choice", "session_mismatch", choice.guard_epoch)
+            if choice.guard_epoch != self._guard.guard_epoch or snapshot.guard_epoch != self._guard.guard_epoch:
+                return self._reject("choice", "stale_guard_epoch", choice.guard_epoch)
+            if choice.plan_generation != plan.plan_generation:
+                return self._reject("choice", "stale_plan_generation", choice.guard_epoch)
+            if plan.guard_epoch != self._guard.guard_epoch or now >= plan.expires_mono_ms:
+                return self._reject("choice", "plan_expired", choice.guard_epoch)
+            if (self._active_snapshot is None or snapshot != self._active_snapshot
+                    or snapshot.candidate_set_id in self._consumed_snapshot_ids):
+                return self._reject("choice", "inactive_or_modified_snapshot", choice.guard_epoch)
+            if choice.candidate_set_id != snapshot.candidate_set_id:
+                return self._reject("choice", "candidate_set_mismatch", choice.guard_epoch)
+            if choice.observation_id != snapshot.observation_id:
+                return self._reject("choice", "observation_mismatch", choice.guard_epoch)
+            if (self._snapshot_capture_ms is None or snapshot.created_mono_ms > now
+                    or not 0 <= now - self._snapshot_capture_ms <= self._config.runtime["max_observation_age_ms"]):
+                return self._reject("choice", "snapshot_observation_expired", choice.guard_epoch)
+            if choice.created_mono_ms < snapshot.created_mono_ms or choice.created_mono_ms > now or now >= choice.expires_mono_ms:
+                return self._reject("choice", "choice_expired_or_future", choice.guard_epoch)
+            if snapshot.get(choice.choice) is None:
+                return self._reject("choice", "choice_not_in_snapshot", choice.guard_epoch)
+            if self._pending_choice is not None or self._active_skill is not None:
+                return self._reject("choice", "busy_active_or_pending", choice.guard_epoch)
+            self._pending_choice = choice
+            self._pending_snapshot = self._active_snapshot
+            self._consumed_snapshot_ids.add(snapshot.candidate_set_id)
+            self._active_snapshot = None
+            return True
+
+    def step(
+        self, observation: Observation, *, candidate_options: Sequence[CandidateOption],
+        image_bytes: Optional[bytes] = None,
+        window_focused: bool = True, emergency_stop: bool = False,
+        visible_alerts: Sequence[VisibleAlert] = (), cancel_callback: Optional[Callable[[], None]] = None,
+        evidence_callback: Optional[Callable[[RiskEvent], None]] = None, skill_duration_ms: int = 120,
+    ) -> Optional[RiskEvent]:
+        """Guard -> lease -> Worker -> RECHECK -> bounded input/visual feedback."""
+        observation = copy.deepcopy(observation)
+        callbacks = dict(cancel_callback=cancel_callback, evidence_callback=evidence_callback)
+        event = self._evaluate_guard_tick(
+            observation, window_focused=window_focused, emergency_stop=emergency_stop,
+            visible_alerts=visible_alerts, **callbacks,
+        )
+        if event is not None:
+            return event
+        # A second caller can still stop the Guard above while the first Worker
+        # is blocked, but cannot start a second pending Worker/action.
+        if not self._step_lock.acquire(blocking=False):
             return None
+        try:
+            return self._step_impl(
+                observation, candidate_options=candidate_options, window_focused=window_focused,
+                visible_alerts=visible_alerts, skill_duration_ms=skill_duration_ms,
+                image_bytes=image_bytes, **callbacks,
+            )
+        finally:
+            self._step_lock.release()
 
-        now = self._clock.now_mono_ms()
-
-        # Renew independent input lease with the fresh observation.
+    def _step_impl(
+        self, observation: Observation, *, candidate_options: Sequence[CandidateOption],
+        window_focused: bool, visible_alerts: Sequence[VisibleAlert], skill_duration_ms: int,
+        image_bytes: Optional[bytes],
+        cancel_callback: Optional[Callable[[], None]],
+        evidence_callback: Optional[Callable[[RiskEvent], None]],
+    ) -> Optional[RiskEvent]:
+        callbacks = dict(cancel_callback=cancel_callback, evidence_callback=evidence_callback)
+        with self._lock:
+            self._sync_guard_state()
+            plan = self._active_plan
+            if self._guard.state != GuardState.RUNNING or plan is None:
+                return None
+            if self._clock.now_mono_ms() >= plan.expires_mono_ms:
+                return self._stop("plan_expired", observation=observation, status=SkillStatus.EXPIRED, **callbacks)
+            if type(skill_duration_ms) is not int or not 0 < skill_duration_ms <= self._config.runtime["rolling_window_ms"]:
+                return self._stop("invalid_skill_duration", observation=observation, **callbacks)
         try:
             self._input.grant_or_renew_lease(
-                session_id=self._session_id,
-                guard_epoch=self._guard.guard_epoch,
-                observation=observation,
+                session_id=self._session_id, guard_epoch=plan.guard_epoch, observation=observation,
                 max_observation_age_ms=self._config.runtime["max_observation_age_ms"],
             )
-        except InputRejectedError as exc:
-            return self._guard.trigger_stop(
-                "lease_rejected",
-                observation=observation,
-                cancel_callback=_combined_cancel,
-                evidence_callback=evidence_callback,
-                detail=str(exc),
-            )
-
-        # Complete active skill if its deadline elapsed.
-        if self._active_skill is not None:
-            if now >= self._active_skill.expires_mono_ms:
-                self._finish_active_skill(SkillStatus.SUCCEEDED, evidence={"completed_at": now})
-            return None
-
-        # No active skill: build snapshot, query Worker, validate Choice, start short skill.
-        snapshot = self.build_candidate_snapshot(observation, candidate_options)
-        choice = self._worker.select_choice(
-            observation=observation,
-            plan=self._active_plan,
-            snapshot=snapshot,
-            now_mono_ms=now,
-        )
-        if not self.accept_choice(choice, snapshot):
-            return None
-
-        option = snapshot.resolve(choice.choice)
-        self._pending_choice = None
-
-        if option.skill in ("wait_and_observe", "request_review", "stop"):
-            self._results.append(
-                SkillResult(
-                    result_id=f"res_{next(self._result_counter)}",
-                    session_id=self._session_id,
-                    guard_epoch=self._guard.guard_epoch,
-                    plan_generation=self._active_plan.plan_generation,
-                    candidate_set_id=snapshot.candidate_set_id,
-                    action_id=f"act_{next(self._action_counter)}",
-                    skill=option.skill,
-                    status=SkillStatus.SUCCEEDED,
-                    started_mono_ms=now,
-                    ended_mono_ms=now,
-                    evidence={"passive_skill": True},
-                )
-            )
-            return None
-
-        action_id = f"act_{next(self._action_counter)}"
-        control_id = str(option.args.get("key", "right"))
-        press_id = f"press_{action_id}"
-        planned_end_mono_ms = now + skill_duration_ms
-        # Give independent input service a hard safety deadline slightly after planned completion
-        # so normal completion releases cleanly while a stalled executor still triggers watchdog release.
-        hard_hold_expires_mono_ms = planned_end_mono_ms + 20
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, InputRejectedError) else type(exc).__name__
+            return self._stop("lease_rejected", observation=observation, detail=detail, **callbacks)
+        with self._lock:
+            self._sync_guard_state()
+            if self._guard.state != GuardState.RUNNING or self._active_plan != plan:
+                return None
+            if self._active_skill is not None:
+                return self._advance_active_skill(observation, **callbacks)
+            try:
+                snapshot = self.build_candidate_snapshot(observation, candidate_options)
+            except Exception as exc:
+                return self._stop("invalid_candidates", observation=observation, detail=type(exc).__name__, **callbacks)
         try:
-            self._input.press(
-                control_id,
-                kind="key",
-                press_id=press_id,
-                session_id=self._session_id,
-                guard_epoch=self._guard.guard_epoch,
-                expires_mono_ms=hard_hold_expires_mono_ms,
-            )
-        except InputRejectedError as exc:
-            return self._guard.trigger_stop(
-                "input_rejected",
-                observation=observation,
-                cancel_callback=_combined_cancel,
-                evidence_callback=evidence_callback,
-                detail=str(exc),
-            )
-
-        self._active_skill = ActiveSkillExecution(
-            action_id=action_id,
-            session_id=self._session_id,
-            guard_epoch=self._guard.guard_epoch,
-            plan_generation=self._active_plan.plan_generation,
-            candidate_set_id=snapshot.candidate_set_id,
-            option=option,
-            started_mono_ms=now,
-            expires_mono_ms=planned_end_mono_ms,
-            held_control_id=control_id,
-            press_id=press_id,
+            request = {
+                "observation": copy.deepcopy(observation), "plan": plan,
+                "snapshot": copy.deepcopy(snapshot), "now_mono_ms": self._clock.now_mono_ms(),
+            }
+            if image_bytes is not None:
+                request["image_bytes"] = image_bytes
+            choice = self._worker.select_choice(**request)
+        except Exception as exc:
+            return self._stop("worker_error", observation=observation, detail=type(exc).__name__, **callbacks)
+        # Model/network time is untrusted. Do not reuse the pre-call clock or a
+        # refresh of the capture timestamp, and do not trust cached focus alone.
+        event = self._evaluate_guard_tick(
+            observation, window_focused=window_focused, visible_alerts=visible_alerts, **callbacks,
         )
+        if event is not None:
+            return event
+        with self._lock:
+            if not isinstance(choice, Choice):
+                return self._stop("invalid_choice", observation=observation, **callbacks)
+            if not self.accept_choice(choice, snapshot):
+                return None
+            # Resolve only our private immutable-in-practice snapshot, never a
+            # mutable object retained by the Worker/caller.
+            assert self._pending_snapshot is not None
+            option = copy.deepcopy(self._pending_snapshot.resolve(choice.choice))
+            self._pending_choice = None
+            self._pending_snapshot = None
+            now = self._clock.now_mono_ms()
+            skill = ActiveSkillExecution(
+                action_id=f"act_{next(self._action_counter)}", session_id=self._session_id,
+                guard_epoch=choice.guard_epoch, plan_generation=choice.plan_generation,
+                candidate_set_id=snapshot.candidate_set_id, option=option,
+                started_mono_ms=now, expires_mono_ms=now + skill_duration_ms,
+                origin_observation_id=observation.observation_id,
+                origin_captured_mono_ms=observation.captured_mono_ms,
+                last_feedback_captured_mono_ms=observation.captured_mono_ms,
+            )
+            self._active_skill = skill
+            if option.skill in self._PASSIVE_SKILLS:
+                try:
+                    report = self._input.release_owned_controls(reason=option.skill)
+                except Exception as exc:
+                    return self._stop("release_failed", observation=observation, detail=type(exc).__name__, **callbacks)
+                if report.status != ReleaseStatus.API_ACCEPTED or report.remaining_ledger_controls:
+                    return self._stop("release_failed", observation=observation, **callbacks)
+                self._active_skill = None
+                self._record_terminal(skill, SkillStatus.SUCCEEDED, {
+                    "passive_skill": True, "success_scope": "control_command_only", "game_outcome_confirmed": False,
+                }, report.status)
+                if option.skill in ("stop", "request_review"):
+                    return self._stop(
+                        "worker_stop" if option.skill == "stop" else "review_requested",
+                        observation=observation, force_stop_session=option.skill == "stop", **callbacks,
+                    )
+                return None
+            key = option.args.get("key")
+            if option.skill not in self._ACTIVE_SKILLS or not isinstance(key, str) or not key.strip():
+                return self._stop("unsupported_skill_or_key", observation=observation, status=SkillStatus.FAILED, **callbacks)
+            target = option.args.get("target_platform")
+            if target is not None and (not isinstance(target, str) or not target.strip()):
+                return self._stop("invalid_target_platform", observation=observation, status=SkillStatus.FAILED, **callbacks)
+            skill.held_control_id = key.lower()
+            skill.press_id = f"press_{skill.action_id}"
+            skill.feedback_deadline_mono_ms = (
+                skill.expires_mono_ms + self._config.runtime["target_stable_ms"]
+                + self._config.runtime["rolling_window_ms"]
+                + self._config.runtime["max_observation_age_ms"] * self._config.runtime["landing_samples"]
+            )
+            try:
+                # The backend independently rechecks focus/epoch/lease/deadline
+                # immediately before the OS boundary, including the Worker gap.
+                self._input.grant_or_renew_lease(
+                    session_id=self._session_id, guard_epoch=skill.guard_epoch, observation=observation,
+                    max_observation_age_ms=self._config.runtime["max_observation_age_ms"],
+                )
+                self._input.press(
+                    skill.held_control_id, kind="key", press_id=skill.press_id,
+                    session_id=skill.session_id, guard_epoch=skill.guard_epoch,
+                    expires_mono_ms=skill.expires_mono_ms + 20,
+                )
+            except Exception as exc:
+                detail = str(exc) if isinstance(exc, InputRejectedError) else type(exc).__name__
+                return self._stop("input_rejected", observation=observation, detail=detail, status=SkillStatus.FAILED, **callbacks)
+        return None
+
+    def _release_active_input(self, skill: ActiveSkillExecution) -> None:
+        if skill.input_completed:
+            return
+        if skill.held_control_id is not None and skill.press_id is not None:
+            if skill.held_control_id not in self._input.held_controls:
+                raise InputRejectedError("Owned press disappeared before normal completion")
+            self._input.release(
+                skill.held_control_id, press_id=skill.press_id,
+                session_id=skill.session_id, guard_epoch=skill.guard_epoch,
+            )
+        skill.input_completed = True
+        skill.release_status = ReleaseStatus.API_ACCEPTED
+
+    def _advance_active_skill(
+        self, observation: Observation, *, cancel_callback: Optional[Callable[[], None]],
+        evidence_callback: Optional[Callable[[RiskEvent], None]],
+    ) -> Optional[RiskEvent]:
+        skill = self._active_skill
+        if skill is None:
+            return None
+        now = self._clock.now_mono_ms()
+        if now < skill.expires_mono_ms:
+            return None
+        callbacks = dict(cancel_callback=cancel_callback, evidence_callback=evidence_callback)
+        try:
+            self._release_active_input(skill)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, InputRejectedError) else type(exc).__name__
+            return self._stop("release_failed", observation=observation, detail=detail, **callbacks)
+        self._sync_guard_state()
+        if self._active_skill is not skill:
+            return None
+        target = skill.option.args.get("target_platform")
+        if target is None:
+            # Backward-compatible pulse result, expressly NOT an edge traversal
+            # or game success claim. CLI/reporting must keep this scope distinct.
+            self._active_skill = None
+            self._record_terminal(skill, SkillStatus.SUCCEEDED, {
+                "completed_at": now, "success_scope": "input_sequence_only", "game_outcome_confirmed": False,
+                "origin_observation_id": skill.origin_observation_id,
+            }, skill.release_status)
+            return None
+        if (not observation.is_duplicate_frame
+                and observation.captured_mono_ms > skill.last_feedback_captured_mono_ms
+                and observation.captured_mono_ms >= skill.expires_mono_ms):
+            skill.last_feedback_captured_mono_ms = observation.captured_mono_ms
+            visible_target = (
+                observation.player_state.get("platform_id") == target
+                and "platform_id" not in observation.unknown_fields
+                and observation.player_state.get("grounded", True) is not False
+            )
+            if visible_target:
+                skill.target_samples += 1
+                if skill.target_since_mono_ms is None:
+                    skill.target_since_mono_ms = observation.captured_mono_ms
+            else:
+                skill.target_samples = 0
+                skill.target_since_mono_ms = None
+        stable_ms = (
+            skill.last_feedback_captured_mono_ms - skill.target_since_mono_ms
+            if skill.target_since_mono_ms is not None else 0
+        )
+        if skill.target_samples >= self._config.runtime["landing_samples"] and stable_ms >= self._config.runtime["target_stable_ms"]:
+            self._active_skill = None
+            self._record_terminal(skill, SkillStatus.SUCCEEDED, {
+                "success_scope": "visible_target_platform", "game_outcome_confirmed": True,
+                "target_platform": target, "target_samples": skill.target_samples,
+                "target_stable_ms": stable_ms, "observation_id": observation.observation_id,
+                "frame_ref": observation.frame_ref, "verification_source": "screen_pixels",
+            }, skill.release_status)
+        elif now >= skill.feedback_deadline_mono_ms:
+            self._active_skill = None
+            edge_id = skill.option.args.get("edge_id")
+            blocked = self.record_edge_failure(edge_id) if isinstance(edge_id, str) else False
+            self._record_terminal(skill, SkillStatus.FAILED, {
+                "reason": "target_not_verified", "success_scope": "none", "game_outcome_confirmed": False,
+                "target_platform": target, "edge_blocked": blocked, "requires_replan": True,
+            }, skill.release_status)
+            self._active_plan = None
+            self._active_snapshot = None
+            self._pending_choice = None
+            self._pending_snapshot = None
         return None
 
     def _finish_active_skill(self, status: SkillStatus, *, evidence: dict[str, Any]) -> None:
-        skill = self._active_skill
-        if skill is None:
-            return
-        now = self._clock.now_mono_ms()
-        if skill.held_control_id is not None and skill.press_id is not None:
-            if skill.held_control_id in self._input.held_controls:
-                self._input.release(
-                    skill.held_control_id,
-                    press_id=skill.press_id,
-                    session_id=skill.session_id,
-                    guard_epoch=skill.guard_epoch,
-                )
-        self._active_skill = None
-        self._results.append(
-            SkillResult(
-                result_id=f"res_{next(self._result_counter)}",
-                session_id=skill.session_id,
-                guard_epoch=skill.guard_epoch,
-                plan_generation=skill.plan_generation,
-                candidate_set_id=skill.candidate_set_id,
-                action_id=skill.action_id,
-                skill=skill.option.skill,
-                status=status,
-                started_mono_ms=skill.started_mono_ms,
-                ended_mono_ms=now,
-                evidence=evidence,
-            )
-        )
+        """Compatibility helper; visible target success is decided only by feedback."""
+        with self._lock:
+            skill = self._active_skill
+            if skill is None:
+                return
+            self._release_active_input(skill)
+            if status == SkillStatus.SUCCEEDED and skill.option.args.get("target_platform") is not None:
+                raise ValueError("Target-bearing skills require visible feedback verification")
+            self._active_skill = None
+            evidence = {**evidence, "success_scope": "input_sequence_only", "game_outcome_confirmed": False}
+            self._record_terminal(skill, status, evidence, skill.release_status)
 
     def record_edge_failure(self, edge_id: str) -> bool:
-        """Record a failed edge; returns True if the edge is now blocked."""
-        count = self._edge_failure_counts.get(edge_id, 0) + 1
-        self._edge_failure_counts[edge_id] = count
-        if count >= self._config.runtime["max_same_edge_failures"]:
-            self._blocked_edges.add(edge_id)
-            return True
-        return False
+        with self._lock:
+            count = self._edge_failure_counts.get(edge_id, 0) + 1
+            self._edge_failure_counts[edge_id] = count
+            if count >= self._config.runtime["max_same_edge_failures"]:
+                self._blocked_edges.add(edge_id)
+                return True
+            return False

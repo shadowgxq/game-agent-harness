@@ -2,7 +2,7 @@
 
 纯视觉游戏 Agent 研究项目：本地 Qwen 选择短技能，反馈执行器落实操作，可插拔 Manager 处理阶段规划，独立 RiskGuard 负责异常停机。Codex 用于开发和离线评估。
 
-**当前版本：V3.0 方案与配置基线。** 已有可运行代码仍只有 `probe_worker.py` 只读视觉探针；Recorder、Dataset Builder、Trainer、Runtime 和 RiskGuard 均待实现。仓库没有真实 500 条游戏数据、训练权重或目标显卡成绩。
+**当前版本：V3.0 本机运行与离线验证版。** 已实现数据导入/人工审核工作流、冻结与评估、只读 DXGI 采集检查、FakeInput 运行和 RiskGuard。本机 RTX 4060 Ti 已跑通未训练的本地视觉 Worker；尚无人工审核的 500 条真实游戏数据、正式基线、训练权重或真实输入验证。
 
 ## V3.0 的第一项学习交付
 
@@ -24,11 +24,11 @@
 | [500 条数据与训练](docs/DATASET_500.md) | 采集、标签、分割、LoRA 与部署复验规格 |
 | [采集与训练实操手册](docs/COLLECT_AND_TRAIN_GUIDE.md) | 从录屏/截图到 CSV 审核、冻结、基线评估与 LoRA 训练的完整命令行步骤 |
 | [异常检测与人工接管](docs/RISK_GUARD.md) | 可见提示、停止状态机、非固定流程与随机性边界 |
-| [鼠标轨迹与键盘间隔算法](docs/INPUT_VARIATION.md) | V3.0 补充：平滑曲线、有界时间变化、离线仿真伪代码与实施流程；待实现 |
+| [鼠标轨迹与键盘间隔算法](docs/INPUT_VARIATION.md) | V3.0 补充：可复现的 FakeInput 离线仿真 |
 | [需求与验收](docs/REQUIREMENTS.md) | 可检查的交付条件 |
 | [开发路线](docs/ROADMAP.md) | 分批实现及实际状态 |
 | [AGENTS.md](AGENTS.md) | Codex 开发约束 |
-| [运行配置](configs/ori2.yaml) / [500 条实验配置](configs/dataset_500.yaml) | 待实现加载器的配置契约 |
+| [运行配置](configs/ori2.yaml) / [500 条实验配置](configs/dataset_500.yaml) | 运行默认值及待完成的真实数据实验 |
 | [评估模板](docs/EVAL_REPORT_TEMPLATE.md) | 基线、微调、硬件和停机证据 |
 | [V2.0 历史设计](docs/Ori2_Luna_Qwen_Game_Agent_V2.md) | 保留原文；冲突处以 V3.0 为准 |
 
@@ -36,25 +36,21 @@
 
 游戏状态只能来自操作系统提供的可见画面。禁止读取或修改目标游戏进程内存、进程注入、游戏 Hook、封包拦截/修改、客户端修改及反作弊绕过。项目自身的图像缓冲、模型显存、运行状态和假输入测试不属于游戏内存读取。
 
-真实输入仅用于明确许可的单人或自建测试环境。冒险岛 N 在本版只作为合法取得的离线画面研究配置，不接正式服自动输入。RiskGuard 发现可见警告、验证、未知界面或运行故障时停止并交还人工；它不预测服务端封号，也不承诺随机操作可以防封。
+真实输入仅用于明确许可的单人或自建测试环境。冒险岛 N 在本版只作为合法取得的离线画面研究配置，不接正式服自动输入。RiskGuard 收到已配置检测器报告的可见警告、验证、未知模态提示或运行故障时停止并交还人工；不能保证识别未配置画面，也不预测服务端封号。
 
-## 当前可以运行：只读视觉探针
+## 在 Windows 上运行（不训练，不发送真实输入）
 
-Windows PowerShell：
+本机项目已有 `.venv`。新装时以 Python 3.11 创建环境并安装 [Windows 运行时版本锁](requirements-win-py311.lock) 与项目：
 
 ```powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$py = '.\.venv\Scripts\python.exe'
+& $py -m pip install -r requirements-win-py311.lock
+& $py -m pip install -e .
+& $py -m game_agent_harness doctor
+& $py -m pytest -q
+& $py -m game_agent_harness run
+& $py -m game_agent_harness sim input-variation
 ```
 
-按 [V3.0 的模型与硬件说明](docs/GAME_AGENT_V3.md) 选择待测模型，使用已验证的 llama.cpp CUDA 构建、匹配的 GGUF 与视觉组件启动本机服务。原 V2.0 §4 保留了安装示例；其 8GB / Q6 默认值不再代表所有设备。
-
-准备两张主角分别位于左侧、右侧的 Ori 2 截图：
-
-```powershell
-.\.venv\Scripts\python.exe .\probe_worker.py .\left.png .\right.png --rounds 15
-```
-
-探针仅向 `127.0.0.1:8080` 发送本地图片，不抓屏、不输入、不调用云端；当前提示词仍针对 Ori 2 的白色主角。它不能用于宣称冒险岛识别、500 条评估或真实操作已经通过。重复两张图的延迟也不能代表新画面的在线延迟。
-
-`doctor / record / dataset / train / run / report` 等统一命令尚未实现，详见执行流程。首次训练前另建训练环境；不要把训练依赖装入只读探针环境。
+更多本机证据、采集和本地视觉自检命令见 [Windows 验收与复现](docs/WINDOWS_LOCAL_RUNBOOK.md)。`run` 默认使用规则 Worker、fixture Manager 和 FakeInput；提供 `--frame-index` 才会回放合法离线素材。`capture-check` 是单独的内存采集诊断，并不实现桌面到真实输入的自动控制。云 Manager 需要显式启用，训练依赖需另建环境。历史 [视觉探针](probe_worker.py) 仅是 Ori 2 左右分类，不能替代完整选择协议和冻结集评估。

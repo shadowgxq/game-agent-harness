@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -25,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DATASET_CFG_PATH = REPO_ROOT / "configs" / "dataset_500.yaml"
 
 
-def test_training_env_manifest_and_tamper_detection(tmp_path: Path) -> None:
+def test_training_env_manifest_and_tamper_detection(tmp_path: Path, monkeypatch) -> None:
     raw_root = tmp_path / "raw"
     curated_dir = tmp_path / "curated"
     samples = _build_fixture_samples(raw_root)
@@ -45,7 +46,9 @@ def test_training_env_manifest_and_tamper_detection(tmp_path: Path) -> None:
     assert manifest["lora_target"] == "language_only"
     assert manifest["train_split_count"] >= 1
 
-    # On non-GPU host, run_lora_training refuses to fake training
+    # Simulate missing training readiness even on hosts that can train.
+    monkeypatch.setattr("game_agent_harness.training.check_training_environment",
+                        lambda: replace(env_report, ready_for_gpu_training=False))
     with pytest.raises(TrainingEnvironmentError):
         run_lora_training(ds_cfg, curated_dir=curated_dir, image_root=raw_root, mode="smoke")
 
@@ -84,6 +87,14 @@ def test_unified_cli_end_to_end_commands(tmp_path: Path, capsys: pytest.CaptureF
     assert run_out["worker"] == "rule"
     assert run_out["held_controls_after_stop"] == []
     assert log_file.is_file()
+    assert any(json.loads(line)["event_type"] == "guard_stop"
+               for line in log_file.read_text(encoding="utf-8").splitlines())
+
+    assert cli_main(["run", "--ticks", "8"]) == 0
+    fixture_out = json.loads(capsys.readouterr().out)
+    assert fixture_out["risk_event"] is None
+    assert fixture_out["input_sequences_completed"] > 0
+    assert fixture_out["visible_game_outcomes_confirmed"] == 0
 
     # 4. dataset validate -> freeze -> export-sft -> eval offline -> train plan
     raw_root = tmp_path / "raw"
@@ -125,3 +136,111 @@ def test_unified_cli_end_to_end_commands(tmp_path: Path, capsys: pytest.CaptureF
         check=True,
     )
     assert json.loads(proc.stdout)["status"] == "ok"
+
+
+def test_worker_eval_requires_verified_bundle_and_preserves_prompt_state(tmp_path, capsys, monkeypatch):
+    from game_agent_harness import worker as worker_module
+    from game_agent_harness.dataset import sha256_file
+
+    raw = tmp_path / "raw"
+    bundle = tmp_path / "frozen"
+    samples = [replace(s, scene_id="synthetic", unknown_fields=("velocity",),
+                       visible_state={"platform_id": "P0"}) for s in _build_fixture_samples(raw)]
+    freeze_dataset_bundle(samples, root_dir=raw, output_dir=bundle, seed=37)
+    digest = sha256_file(bundle / "manifest.json")
+    calls = []
+
+    def fake_transport(url, headers, payload, timeout):
+        calls.append(payload)
+        allowed = payload["response_format"]["json_schema"]["schema"]["properties"]["choice"]["enum"]
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"choice": allowed[0]})}}]}
+
+    monkeypatch.setattr(worker_module, "_default_worker_transport", fake_transport)
+    args = ["eval", "run-worker", "--curated-dir", str(bundle), "--split", "validation"]
+    assert cli_main([*args, "--manifest-sha256", "0" * 64]) == 2
+    assert cli_main([*args, "--manifest-sha256", digest, "--require-experiment-500"]) == 2
+    assert cli_main([*args, "--output", str(bundle / "manifest.json")]) == 2
+    assert cli_main(["dataset", "export-sft", "--curated-dir", str(bundle), "--split", "train",
+                     "--output", str(bundle / "export.jsonl")]) == 2
+    assert not calls
+    capsys.readouterr()
+
+    assert cli_main([*args, "--manifest-sha256", digest]) == 0
+    assert calls
+    records, _ = load_frozen_split_sft_records(bundle, split_name="validation")
+    prompts = [p["messages"][0]["content"][1]["text"] for p in calls]
+    sft_prompts = [r["messages"][0]["content"][1]["text"] for r in records]
+    assert prompts == sft_prompts
+    assert all('"platform_id"' in prompt and '"P0"' in prompt for prompt in prompts)
+    report = capsys.readouterr().out
+    assert digest in report
+    assert "非正式 500 条基线" in report
+
+    # A write after bundle verification must not silently change the pixels sent.
+    from game_agent_harness import cli as cli_module
+    verify = cli_module.verify_frozen_dataset_bundle
+    def verify_then_change_image(*args, **kwargs):
+        verified = verify(*args, **kwargs)
+        all_samples, splits, _manifest = verified
+        sample = next(s for s in all_samples if s.id == splits["validation"][0])
+        image = bundle / sample.frame_ref
+        image.write_bytes(image.read_bytes() + b"changed")
+        return verified
+    monkeypatch.setattr(cli_module, "verify_frozen_dataset_bundle", verify_then_change_image)
+    calls.clear()
+    assert cli_main([*args, "--manifest-sha256", digest]) == 2
+    assert not calls
+
+
+def test_formal_worker_rejects_imbalanced_grouped_split(tmp_path, capsys, monkeypatch):
+    from game_agent_harness import cli as cli_module
+
+    rows = [type("Row", (), {"id": str(i)})() for i in range(500)]
+    manifest = {"total_samples": 500, "provenance_status": "recorded"}
+    splits = {"train": [r.id for r in rows[:440]],
+              "validation": [r.id for r in rows[440:470]],
+              "test": [r.id for r in rows[470:]]}
+    monkeypatch.setattr(cli_module, "verify_frozen_dataset_bundle", lambda *a, **kw: (rows, splits, manifest))
+    assert cli_main(["eval", "run-worker", "--curated-dir", str(tmp_path),
+                     "--manifest-sha256", "0" * 64, "--require-experiment-500"]) == 2
+    assert "400/50/50" in capsys.readouterr().err
+
+
+def test_video_replay_checks_index_and_stops_on_visible_alert(tmp_path, capsys):
+    import cv2
+    import numpy as np
+
+    src = tmp_path / "demo.avi"
+    writer = cv2.VideoWriter(str(src), cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (64, 48))
+    assert writer.isOpened()
+    try:
+        for i in range(8):
+            writer.write(np.full((48, 64, 3), 27 * i, dtype=np.uint8))
+    finally:
+        writer.release()
+    root = tmp_path / "raw"
+    assert cli_main(["dataset", "extract-video", "--video", str(src), "--output-dir", str(root),
+                     "--session-id", "sample_video", "--episode-id", "ep1", "--fps", "25"]) == 0
+    capsys.readouterr()
+    index = root / "frame_index.json"
+    entries = json.loads(index.read_text(encoding="utf-8"))["frames"]
+    assert [r["video_pts_ms"] for r in entries[:3]] == pytest.approx([0, 40, 80])
+    scene = tmp_path / "scene.yaml"
+    scene.write_text(
+        "scene_id: synthetic_replay\nclient_size: [64, 48]\nrisk_templates:\n"
+        f"  - name: synthetic_warning\n    alert_kind: warning\n    content_sha256: {entries[2]['frame_sha256']}\n",
+        encoding="utf-8",
+    )
+    run_args = ["run", "--frame-index", str(index), "--scene-config", str(scene), "--ticks", "6"]
+    assert cli_main(run_args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["frame_source"] == "offline_replay"
+    assert result["ticks"] == 2
+    assert result["guard_state"] == "STOPPED"
+    assert result["risk_event"] == "verification_or_unknown_modal"
+    assert result["held_controls_after_stop"] == []
+    assert result["visible_game_outcomes_confirmed"] == 0
+
+    (root / entries[2]["frame_ref"]).write_bytes((root / entries[1]["frame_ref"]).read_bytes())
+    assert cli_main(run_args) != 0
+    assert "SHA256" in capsys.readouterr().err
