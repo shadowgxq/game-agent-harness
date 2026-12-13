@@ -12,7 +12,10 @@ from .capture import CapturedFrame
 from .contracts import Observation
 from .maple_experience import Experience, read_experience
 from .maple_markers import health_bars, markers, minimap_marker, nearby_targets
-from .maple_movement import LEFT, RIGHT, lateral_landings, platform_support, upper_landing, walking_limits
+from .maple_movement import (
+    LEFT, RIGHT, harp_platforms, lateral_landings, platform_options, platform_support,
+    upper_landing, walking_limits,
+)
 from .maple_runes import RuneSight
 from .maple_summons import buff_visible
 from .window_locator import WindowInfo
@@ -110,6 +113,7 @@ class MapleScene:
     def __init__(self, target: WindowInfo, *, resources=False, slots=None):
         self.title_reference = None
         self.forest_layout = None
+        self.deferred_rune = None
         self.experience = Experience()
         self.level_reference = None
         self.resources = resources
@@ -344,6 +348,8 @@ class MapleScene:
                 state["walk_limits"] = walking_limits(terrain, xy)
                 state["upper_landing"] = upper_landing(terrain, xy)
                 state["lateral_landings"] = lateral_landings(terrain, xy)
+            elif xy and (platforms := harp_platforms(mini)):
+                state.update(platform_options(platforms, xy))
             picture = full[:, :768]
             state.update(self.resources_state(full[:, 768:]))
             if self.summon_keys:

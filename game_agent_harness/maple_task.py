@@ -38,8 +38,8 @@ from .maple_actions import action_chunks, bind_windows
 from .maple_combat import combat_scope
 from .maple_intent import AttackTrack, IntentTrail
 from .maple_markers import bar_change, target_still_visible
-from .maple_movement import DIRECTIONS, Walk, available_distance
-from .maple_profile import Profile
+from .maple_movement import DIRECTIONS, LandingHistory, Walk, available_distance
+from .maple_profile import Profile, jump_offset
 from .maple_progress import (
     ATTACKS,
     JUMPS,
@@ -93,6 +93,8 @@ class PendingDecision:
     ticket: Ticket
     future: Future
     combat: dict | None = None
+    summon: str | None = None
+    route: dict | None = None
 
 
 class TaskSession:
@@ -147,7 +149,9 @@ class TaskSession:
         if intent_control and (not self.local_training or not isinstance(backend, (FakeInputService, TaskInput))
                                or queue_enabled or adaptive_queue):
             raise ValueError("Intent control requires local training and a dedicated input backend")
-        self.intent = IntentTrail() if intent_control else None
+        self.intent = intent_control
+        # Tracking is independent of the local-only compact decision protocol.
+        self.trail = IntentTrail() if self.realtime else None
         self.buffer = ActionBuffer() if queue_enabled or adaptive_queue or intent_control else None
         self.summons = SummonRotation(profile.summon_keys if self.realtime else ())
         self.adaptive_queue = adaptive_queue
@@ -166,12 +170,14 @@ class TaskSession:
         if self.buffer:
             self.pipeline.update(queue_proposed=0, queue_taken=0, queue_dropped=0, direction_kept=0,
                                  late_observations=0, async_reviews=0, long_continuations=0)
+        self.pipeline.update(revalidated=0, walk_adjustments=0)
         if self.intent:
-            self.pipeline.update(revalidated=0, local_continuations=0, walk_adjustments=0, early_refills=0)
+            self.pipeline.update(local_continuations=0, early_refills=0)
         self.verified_slots = set()
         self.input_active = False
         self.operations = []
         self.blocked_walk = None
+        self.landings = LandingHistory()
         self.failures = {}
         self.samples = None
         self.during = None
@@ -293,8 +299,8 @@ class TaskSession:
                 self._observe_feedback(current)
             if self.history is not None:
                 self.history.add(current)
-            if self.intent:
-                self.intent.add(current)
+            if self.trail:
+                self.trail.add(current)
             if self.pending and self.pending.future.done() and not self.pending.future.exception():
                 selected, visual, _ = self.pending.future.result()
                 if visual.get("risk") in ("warning", "obstructed"):
@@ -320,6 +326,8 @@ class TaskSession:
 
     def _state(self, view):
         state = dict(view.obs.player_state)
+        if self.realtime and view.xy and (avoid := self.landings.nearby(view.xy, self.now())):
+            state["avoid_jumps"] = avoid
         if state.get("minimap_xy") is None:
             state.pop("minimap_xy", None)
         if state.pop("level_signature", None) == self.level_signature and self.level is not None:
@@ -391,6 +399,9 @@ class TaskSession:
                 signals.append("signals=" + signal)
         if self.manager.cloud_enabled:
             observed["available_actions"] = list(self.profile.available(anchor, visual=observed.get("visual")))
+            if observed.get("avoid_jumps"):
+                observed["available_actions"] = [k for k in observed["available_actions"]
+                                                 if k not in observed["avoid_jumps"]]
         if signals:
             observed["signals"] = signals
         self._read(self.now())
@@ -481,12 +492,14 @@ class TaskSession:
 
     def _review_actions(self, anchor, current, visual):
         if (not anchor.xy or anchor.xy != current.xy or not anchor.player or not current.player
-                or not anchor.matches_scene(current)
                 or any(abs(a-b) > 12 for a, b in zip(anchor.player, current.player))):
             return []
         plan = self.manager.plan
         first = self._choices(anchor, plan, visual)
         latest = self._choices(current, plan, visual)
+        if not anchor.matches_scene(current):
+            return [a for a in first if a in latest and self.trail
+                    and self.trail.matches(anchor, current, a, visual, 4)]
         # A monster crossing the player does not invalidate a visible platform.
         # Only retain terrain-backed movement if the target layout changed.
         if not self._same_view(anchor, current):
@@ -500,21 +513,26 @@ class TaskSession:
                                self.cfg.runtime["target_stable_ms"])
 
     def _permitted(self, ticket, name, before, after, aligned=False):
+        return self._input_blocker(ticket, name, before, after, aligned) is None
+
+    def _input_blocker(self, ticket, name, before, after, aligned=False):
         """Recheck timing and visual stability for an already available action."""
         self.profile.check()
         # Walks can finish at any observation and have a separate stop deadline.
         if self.profile.training and after.xy and self.idle_positions and not self._stationary():
-            return False
+            return "unstable_position"
         if name in DIRECTIONS or (self.profile.training and before.xy != after.xy):
             if not before.xy or not after.xy or any(abs(a-b) > 1 for a, b in zip(before.xy, after.xy)):
-                return False
+                return "origin_moved"
         longest = 0 if name in DIRECTIONS else self.profile.timings[name].max_duration_ms
         if (
             not self.manager.permits(ticket, longest + 60)
             or self.now() + longest >= self.deadline
         ):
-            return False
-        return aligned or before.matches_scene(after)
+            return "insufficient_time"
+        if not aligned and not before.matches_scene(after):
+            return "changed_before_input"
+        return None
 
     def _hold_until(self, end):
         while self.now() < end:
@@ -539,20 +557,45 @@ class TaskSession:
         return before.matches_scene(current)
 
     def _rune_requires_attention(self, view):
-        if self.skip_rune_search:
-            return bool(view.rune.arrows or view.rune.curse)
-        return view.rune.visible
+        sight = view.rune
+        if sight.arrows or sight.curse:
+            return True
+        if self.skip_rune_search or not sight.visible or not view.xy or self.input_active:
+            return False
+        if self.scene.deferred_rune:
+            marker, until = self.scene.deferred_rune
+            if self.now() < until and (not sight.marker or sight.marker == marker):
+                return False
+        if sight.within_reach(view, sight.marker):
+            return True
+        # A distant optional marker must never replace the training plan.
+        if self.manager.recovery_actions is not None or self.summons.due(self.summons.names, view.obs.captured_mono_ms):
+            return False
+        return bool(self._rune_walk(view, sight.marker))
+
+    @staticmethod
+    def _rune_walk(view, marker):
+        if not marker or not view.xy or abs(marker[1] - view.xy[1]) > 2:
+            return None
+        dx = marker[0] - view.xy[0]
+        name = "move_right" if dx > 0 else "move_left"
+        limit = available_distance(name, view.xy[0], view.obs.player_state.get("walk_limits"))
+        return name if 4 <= abs(dx) <= min(12, limit) else None
 
     def _choices(self, current, plan, visual=None):
         choices = self.profile.available(current, plan, visual=visual)
         if self.rune:
             if not self.rune.can_move(current):
                 return {}
-            choices = {k: v for k, v in choices.items() if k in DIRECTIONS or k in JUMPS}
+            walk = self._rune_walk(current, self.rune.target)
+            choices = {k: v for k, v in choices.items() if k == walk}
         elif self.rune_enabled and self._rune_requires_attention(current):
             return {}
         if self.manager.recovery_actions is not None:
             choices = {k: v for k, v in choices.items() if k in self.manager.recovery_actions}
+        if self.realtime and current.xy:
+            for action in self.landings.nearby(current.xy, self.now()):
+                choices.pop(action, None)
         for action in list(choices):
             if self.failures.get((current.xy, action), 0) >= self.cfg.runtime["max_same_edge_failures"]:
                 choices.pop(action)
@@ -566,8 +609,12 @@ class TaskSession:
         choices.pop(name, None)
         return choices
 
-    def _snapshot(self, view, choices):
-        options = compile_options(choices, view.xy, view.obs.player_state.get("walk_limits"))
+    def _snapshot(self, view, choices, *, route=None):
+        limits = view.obs.player_state.get("walk_limits")
+        if self.rune and self.rune.target and view.xy:
+            distance = abs(self.rune.target[0] - view.xy[0])
+            limits = {k: min(distance, available_distance(k, view.xy[0], limits)) for k in DIRECTIONS}
+        options = compile_options(choices, view.xy, limits, route=route)
         if self.realtime:
             options = bind_windows(options, self.profile, self.window_ms)
         return CandidateSnapshot(
@@ -581,20 +628,32 @@ class TaskSession:
             raise TaskStop("release_unconfirmed")
         available = proposal_actions(view, self._choices(view, plan))
         summon = None
-        if self.summons.names and not self.rune and self.manager.recovery_actions is None:
-            summon = self.summons.due(available, view.obs.captured_mono_ms)
+        if self.summons.names and not self.rune:
+            summon = self.summons.due(available, view.obs.captured_mono_ms, nearby=bool(view.targets))
             available = {k: v for k, v in available.items() if k not in self.summons.names or k == summon}
             if summon:
-                available = {summon: available[summon], **available}
-        snapshot = self._snapshot(view, available)
+                # Reserve one decision for upkeep. Wait, review and stop stay available.
+                available = {summon: available[summon]}
+        route = None
+        if not summon and not self.rune and self.manager.recovery_actions is None:
+            route = self.landings.approach(view, available, jump_offset(view, view.tag_layer))
+            if route:
+                name = route["skill"]
+                available = {name: available[name], **{k: v for k, v in available.items()
+                                                       if k not in JUMPS and k not in DIRECTIONS}}
+        snapshot = self._snapshot(view, available, route=route)
         state = self.history.state(view, self._state(view), plan["state_fields"])
+        if route:
+            state["approach"] = route
         if not self.rune and (hint := self.progress.hint(view.xy)):
             state["recent_result"] = hint
         history = self.history.recent(view.obs.captured_mono_ms)
         local_plan = dict(plan, operation_note=self.profile.operation_note)
         if summon:
             local_plan.update(summon_due=summon, operation_note="召唤可用，站稳时优先补召唤 " + summon + "。")
-        if self.progress.combat and not self.rune and self.manager.recovery_actions is None:
+        if route:
+            local_plan["operation_note"] = "上层起跳点需要换位置。路径或落点可见时先靠近，落地再观察。"
+        if self.progress.combat and not summon and not route and not self.rune and self.manager.recovery_actions is None:
             local_plan["combat"] = self.progress.combat.advice()
         if self.intent and not self.rune and self.manager.recovery_actions is None:
             local_plan["intent_control"] = True
@@ -604,13 +663,14 @@ class TaskSession:
                               success="与石碑同层且靠近后站稳", strategy="", operation_note="")
         # Prefer a shorter answer while landing, recovering, or reacquiring a
         # target. The longer prediction only pays off with a stable origin.
-        sequence = self.buffer and not self.intent and not self.rune and self.manager.recovery_actions is None and (
-            not self.adaptive_queue or self.buffer.stable_origin(view, self.history.frames))
+        sequence = (self.buffer and not summon and not route and not self.intent and not self.rune
+                    and self.manager.recovery_actions is None
+                    and (not self.adaptive_queue or self.buffer.stable_origin(view, self.history.frames)))
         if self.adaptive_queue and local_plan.get("combat", {}).get("strategy") == "sweep" and view.targets:
             sequence = False
         kwargs = {"sequence": True} if sequence else {}
         future = self.pool.submit(self.worker.decide, view, history, local_plan, state, snapshot, feedback, **kwargs)
-        return PendingDecision(view, snapshot, ticket, future, local_plan.get("combat"))
+        return PendingDecision(view, snapshot, ticket, future, local_plan.get("combat"), summon, route)
 
     def _prefetch(self, view, plan, ticket, name=None):
         if self.rune or (self.rune_enabled and self._rune_requires_attention(view)):
@@ -635,14 +695,23 @@ class TaskSession:
             self.pending = None
 
     def _prefetch_matches(self, job, view):
-        if self._same_view(job.anchor, view):
-            return True
-        if not job.future.done() or job.future.exception():
+        if not job.future.done():
+            return (self._same_view(job.anchor, view)
+                    and job.anchor.obs.player_state.get("visible_slots") == view.obs.player_state.get("visible_slots"))
+        if job.future.exception():
             return False
         choice, visual, _ = job.future.result()
         option = job.snapshot.get(choice)
-        if (self.intent and option and self.intent.matches(job.anchor, view, option.skill, visual,
-                                                           option.args.get("distance_px", 0))):
+        if option:
+            slot = self.profile.gestures.get(option.skill, {}).get("tap", option.skill)
+            if slot in self.profile.slots and slot not in view.obs.player_state.get("visible_slots", ()):
+                return False
+            if view.xy and option.skill in self.landings.nearby(view.xy, self.now()):
+                return False
+        if self._same_view(job.anchor, view):
+            return True
+        if (self.trail and option and self.manager.recovery_actions is None
+                and self.trail.matches(job.anchor, view, option.skill, visual, option.args.get("distance_px", 0))):
             return True
         if not option or option.skill not in ATTACKS:
             return False
@@ -654,9 +723,15 @@ class TaskSession:
         )
 
     def _decision(self, current, plan, ticket):
+        def pending_summon(view):
+            if self.rune or self.manager.recovery_actions is not None:
+                return None
+            return self.summons.due(plan["actions"], view.obs.captured_mono_ms, nearby=bool(view.targets))
+
         if self.buffer and self.buffer.steps:
             # Prefer newer independent evidence when an overlapping refill is ready.
-            if self.pending and self.pending.future.done() and self._prefetch_matches(self.pending, current):
+            if pending_summon(current) or (self.pending and self.pending.future.done()
+                                            and self._prefetch_matches(self.pending, current)):
                 self.pipeline["queue_dropped"] += self.buffer.clear()
             queued = self.buffer.take(current, plan, ticket, self)
             if queued:
@@ -664,14 +739,14 @@ class TaskSession:
                 return queued
         start = self.now()
         job = self.pending
-        if self.intent and job and not job.future.done() and not self._same_view(job.anchor, current):
+        if job and not job.future.done() and (not self._same_view(job.anchor, current)
+                or job.anchor.obs.player_state.get("visible_slots") != current.obs.player_state.get("visible_slots")):
             # The worker must be drained either way. Revalidate its actual intent before discarding it.
             self._await_worker(job.future, job.snapshot.created_mono_ms)
             current = self.view
         if job and (not self.manager.permits(job.ticket) or job.snapshot.guard_epoch != self.guard.guard_epoch
                     or self.now() - job.snapshot.created_mono_ms >= self.cfg.worker["deadline_ms"]
-                    or not self._prefetch_matches(job, current)
-                    or job.anchor.obs.player_state.get("visible_slots") != current.obs.player_state.get("visible_slots")):
+                    or job.summon != pending_summon(current) or not self._prefetch_matches(job, current)):
             self._discard_pending()
             if not job.future.cancelled():
                 # Drain the single worker before anchoring a new request. Never queue stale frames.
@@ -693,6 +768,14 @@ class TaskSession:
             self.pipeline["reused"] += 1
             self.pipeline["overlap_ms"] += min(start - job.snapshot.created_mono_ms, metrics["decision_ms"])
         metrics = dict(metrics, prefetched=prefetched, wait_ms=self.now() - start)
+        if job.summon:
+            metrics["summon_due"] = job.summon
+            if choice == "wait":
+                self.summons.defer(job.summon, self.now())
+        if job.route:
+            metrics["approach"] = job.route
+            if choice == "wait":
+                self.landings.retry_after = self.now() + 2500
         if job.combat:
             metrics["combat"] = job.combat
         if self.buffer:
@@ -771,7 +854,7 @@ class TaskSession:
                     reason = "hud_changed"
                 elif view and self.now() < deadline:
                     reason = walk.update(view.xy, self.now(), self.profile.stall_ms)
-                    if self.intent and not self.rune and reason is None and view.player:
+                    if self.realtime and not self.rune and reason is None and view.player:
                         advance = walk.last_dx * sign
                         limits = view.obs.player_state.get("walk_limits")
                         if limits is not None and advance >= 0:
@@ -1162,7 +1245,9 @@ class TaskSession:
         if retry and not outcome["confirmed"] and not outcome["exp_gain"] and before.image == after.image:
             # Do not replay inputs on a frozen view. Keep polling until a fresh scene arrives.
             self.await_change = after.image
-        if self.progress and (name in DIRECTIONS or name in JUMPS) and not outcome["confirmed"] and before.xy:
+        if self.realtime and name in JUMPS and motion and "rise" in motion:
+            self.landings.record(before.xy, name, motion, self.now())
+        elif self.progress and (name in DIRECTIONS or name in JUMPS) and not outcome["confirmed"] and before.xy:
             edge = (before.xy, name)
             self.failures[edge] = self.failures.get(edge, 0) + 1
 
@@ -1178,10 +1263,10 @@ class TaskSession:
         lateral = (name in ("jump_left", "jump_right")
                    and all(name[5:] in v.obs.player_state.get("lateral_landings", ())
                            for v in (anchor, current)))
-        if self.realtime and (name in ATTACKS or lateral) and not anchor.matches_scene(current):
+        tracked = (self.trail and not self.rune
+                   and self.trail.matches(anchor, current, name, visual, option.args.get("distance_px", 0)))
+        if self.realtime and not tracked and (name in ATTACKS or lateral) and not anchor.matches_scene(current):
             offset = anchor.scroll_offset(current)
-        tracked = (self.intent and not self.rune and self.manager.recovery_actions is None
-                   and self.intent.matches(anchor, current, name, visual, option.args.get("distance_px", 0)))
         if (not self.manager.permits(ticket)
                 or choice.plan_generation != ticket.revision):
             cause = "plan_changed"
@@ -1204,11 +1289,13 @@ class TaskSession:
         elif name in DIRECTIONS and option.args["distance_px"] > available_distance(
                 name, current.xy[0], current.obs.player_state.get("walk_limits")):
             cause = "outside_minimap"
-        elif not self._permitted(ticket, name, anchor, current, offset is not None or tracked):
-            cause = "changed_before_input"
-        elif self.now() - current.obs.captured_mono_ms > self.age:
+        else:
+            cause = self._input_blocker(ticket, name, anchor, current, offset is not None or tracked)
+        if not cause and self.now() - current.obs.captured_mono_ms > self.age:
             cause = "stale_before_input"
         if cause:
+            if name in self.summons.names and cause != "summon_not_ready":
+                self.summons.defer(name, self.now())
             if self.buffer:
                 self.pipeline["queue_dropped"] += self.buffer.prune(cause, option.id, visual)
             changed = anchor.changed_fraction(current)
@@ -1221,7 +1308,8 @@ class TaskSession:
             )
             # Movement during inference invalidates the aim, not the current objective.
             # Wait for a stable origin before retrying. No input has been sent.
-            if (self.realtime and cause in ("player_changed", "target_changed", "changed_before_input")
+            if (self.realtime and cause in ("player_changed", "target_changed", "changed_before_input",
+                                             "unstable_position", "origin_moved")
                     and current.xy and (not self._stationary() or not self._same_view(anchor, current))):
                 self.discarded = 0
                 self._release()
@@ -1245,9 +1333,9 @@ class TaskSession:
         step = dict(candidate_set_id=snapshot.candidate_set_id, choice_id=choice.choice_id)
         if self.intent:
             step["intent_expires"] = snapshot.created_mono_ms + self.cfg.worker["deadline_ms"]
-            if tracked and offset is None and not anchor.matches_scene(current):
-                self.pipeline["revalidated"] += 1
-                step["revalidated"] = True
+        if tracked and not anchor.matches_scene(current):
+            self.pipeline["revalidated"] += 1
+            step["revalidated"] = True
         index = len(self.operations)
         try:
             if name in DIRECTIONS:
@@ -1321,6 +1409,15 @@ class TaskSession:
                            curse=current.rune.curse)
             return True
         step = self.rune.next_step(current, self.now(), self._stationary())
+        if self.rune.phase == "approach" and not current.rune.curse and not current.rune.arrows:
+            if (step in ("rune_unreachable", "rune_target_lost") or
+                    (step in ("seek", "wait") and self.now() - self.rune.start >= 3500) or
+                    (step == "seek" and not self._rune_walk(current, self.rune.target))):
+                self._release()
+                self.scene.deferred_rune = (self.rune.target, self.now() + 60000)
+                self._rune_log("deferred", marker=self.rune.target, reason=step)
+                self.rune = None
+                return True
         if step == "seek":
             return False
         if step == "wait":
@@ -1441,8 +1538,7 @@ class TaskSession:
                         break
                 self._rune_log("clear")
                 self.history = VisualHistory()
-                if self.intent:
-                    self.intent = IntentTrail()
+                self.trail = IntentTrail()
                 continue
             if self.rune_enabled and (self.rune or self._rune_requires_attention(current)) and self._handle_rune(current):
                 continue

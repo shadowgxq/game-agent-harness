@@ -6,13 +6,14 @@ from dataclasses import dataclass
 from .agent_store import encode
 from .maple_combat import combat_hint
 from .maple_movement import DIRECTIONS, available_distance
+from .maple_profile import preferred_skills
 from .maple_progress import ATTACKS
-from .maple_realtime import skill_id, unpack
+from .maple_realtime import JUMP_GUIDE, skill_id, unpack
 from .maple_summons import SUMMON_KEYS
 from .worker import WorkerError
 
 
-def intent_request(plan, state, feedback, fields):
+def intent_request(plan, state, feedback, fields, view=None):
     # Each ready_* value asserts BOTH a clear screen and stable footing.
     options = {}
     for code in fields["chunk"]:
@@ -46,6 +47,15 @@ def intent_request(plan, state, feedback, fields):
         )
     lines.append(encode(state))
     lines.append("选一个 " + " ".join(choices))
+    if view is not None and not plan.get("summon_due"):
+        offered = {skill_id(code) for code in fields["chunk"]}
+        if offered.intersection(("jump_left", "jump_right", "double_jump")):
+            lines.append(JUMP_GUIDE)
+            preferred = preferred_skills(view, offered, view.tag_layer)
+            for name in ("jump_left", "jump_right", "double_jump"):
+                if name in preferred:
+                    lines.append("落点可见且站稳时优先核对 ready_" + name)
+                    break
     if plan.get("summon_due"):
         lines.append("确认正常且站稳时优先选 ready_" + plan["summon_due"])
     return "\n".join(lines), options, {"choice": {"type": "string", "enum": choices}}
@@ -87,6 +97,9 @@ class Cue:
     hud: tuple
     limits: dict | None
     active: tuple
+    landings: tuple
+    upper: bool | None
+    lower: bool | None
 
     @classmethod
     def read(cls, view):
@@ -104,6 +117,9 @@ class Cue:
             ),
             state.get("walk_limits"),
             tuple(state.get("active_summons", ())),
+            tuple(state.get("lateral_landings", ())),
+            state.get("upper_landing"),
+            state.get("lower_landing"),
         )
 
 
@@ -124,7 +140,15 @@ class IntentTrail:
         self.frames.append(Cue.read(view))
 
     def matches(self, before, after, name, visual, distance=0):
-        if name not in ATTACKS and name not in DIRECTIONS and name not in SUMMON_KEYS:
+        lateral = name in ("jump_left", "jump_right")
+        vertical = name in ("wings", "drop_through")
+        if (
+            not lateral
+            and not vertical
+            and name not in ATTACKS
+            and name not in DIRECTIONS
+            and name not in SUMMON_KEYS
+        ):
             return False
         anchor = Cue.read(before)
         end = after.obs.captured_mono_ms
@@ -139,6 +163,20 @@ class IntentTrail:
             return False
         if name in SUMMON_KEYS and (name not in anchor.hud[3] or name in anchor.active):
             return False
+        if lateral and (
+            name[5:] not in anchor.landings
+            or visual.get("landing_horizontal") not in (name[5:], "both")
+        ):
+            return False
+        if vertical:
+            direction = "above" if name == "wings" else "below"
+            if visual.get("landing_vertical") not in (direction, "both"):
+                return False
+            if not (anchor.upper if name == "wings" else anchor.lower):
+                return False
+        # Only the selected skill's availability matters. Other cooldowns
+        # routinely change during inference.
+        slot = "primary_skill" if name in ATTACKS else name
         side = visual.get("target")
         points = anchor.targets.get(side, ())
         if name in ATTACKS and (
@@ -157,7 +195,8 @@ class IntentTrail:
             if cue.ms <= anchor.ms:
                 continue
             if (
-                cue.hud != anchor.hud
+                cue.hud[:3] != anchor.hud[:3]
+                or (slot in cue.hud[3]) != (slot in anchor.hud[3])
                 or not cue.xy
                 or not cue.player
                 or cue.ms - prev.ms > 100
@@ -171,6 +210,13 @@ class IntentTrail:
             if name in ATTACKS:
                 points = follow(points, cue.targets.get(side, ()), dx, dy)
                 if not points:
+                    return False
+            elif lateral or vertical:
+                if any(abs(a - b) > 12 for a, b in zip(cue.player, anchor.player)):
+                    return False
+                if lateral and name[5:] not in cue.landings:
+                    return False
+                if vertical and not (cue.upper if name == "wings" else cue.lower):
                     return False
             elif name in SUMMON_KEYS:
                 if name in cue.active or any(

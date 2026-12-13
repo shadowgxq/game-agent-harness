@@ -200,6 +200,11 @@ class TrainingProgress(ExperienceProgress):
         fresh = xy and not any(self.near(xy, point) for point in self.visited)
         if feedback["confirmed"] and feedback["effect"] == "visible_hit":
             cause = "visible_hit"
+        elif action in SUMMONS and feedback["confirmed"] and feedback["effect"] == "summon_visible":
+            # Upkeep is neither an unresolved attack nor experience progress.
+            # Keep the longer no-gain counter running across successful casts.
+            self.recent.append((action, xy, "summon_visible"))
+            return
         elif feedback["confirmed"] and motion:
             cause = "new_position" if fresh else "revisited_position"
         elif action in ATTACKS:

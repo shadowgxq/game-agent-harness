@@ -33,15 +33,16 @@ PASSIVE = (
 )
 
 
-def compile_options(actions, xy, limits=None):
+def compile_options(actions, xy, limits=None, *, route=None):
     """Bind distances before inference. Never accept model-generated actuator parameters."""
     options = []
     for name, description in actions.items():
         if name in DIRECTIONS:
             if xy:
                 bound = available_distance(name, xy[0], limits)
-                for distance in (4, 12):
-                    if distance <= bound:
+                distances = (route["distance_px"],) if route and route["skill"] == name else (4, 12)
+                for distance in distances:
+                    if 4 <= distance <= bound:
                         options.append(CandidateOption(f"{name}_{distance}", name,
                                                        {"distance_px": distance}, description))
         else:
@@ -310,7 +311,7 @@ class VisualWorker:
         fields = domains(snapshot, view.targets)
         if intent:
             from .maple_intent import intent_request
-            prompt, intent_options, intent_fields = intent_request(plan, state, feedback, fields)
+            prompt, intent_options, intent_fields = intent_request(plan, state, feedback, fields, view)
         else:
             prompt = prompt_for(plan, state, snapshot, feedback, fields, view, sequence=sequence)
         measured = self.capacity.measure(prompt, shape, snapshot.option_ids())

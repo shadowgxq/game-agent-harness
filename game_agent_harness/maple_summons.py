@@ -29,6 +29,7 @@ class SummonRotation:
     def __init__(self, names):
         self.names = tuple(names)
         self.ready_since = {}
+        self.deferred_until = {}
         self.last_press = {}
         self.attempts = {}
         self.seen_active = set()
@@ -56,21 +57,27 @@ class SummonRotation:
         failures = self.attempts.get(name, 0)
         return 5000 if failures < 2 else 15000 if failures == 2 else 30000
 
-    def due(self, available, ms):
+    def due(self, available, ms, *, nearby=True):
         choices = [
             name
             for name in self.names
             if name in available
             and name in self.ready_since
             and ms - self.ready_since[name] >= 300
+            and ms >= self.deferred_until.get(name, 0)
             and (
                 name not in self.last_press
                 or ms - self.last_press[name] >= self.retry_after(name)
             )
         ]
-        return min(
-            choices, key=lambda name: self.last_press.get(name, -1), default=None
-        )
+        # On a tie establish a fixed summon near enemies, a mobile one while travelling.
+        preferred = "siege_bomber" if nearby else "scurvy_summons"
+        return min(choices, key=lambda name: (self.last_press.get(name, -1), name != preferred), default=None)
+
+    def defer(self, name, ms):
+        # No input was sent. Give combat a turn before asking for this cast again.
+        self.deferred_until[name] = ms + 1800
+        self.log.append((ms, name, "deferred"))
 
     def pressed(self, name, ms):
         self.ready_since.pop(name, None)

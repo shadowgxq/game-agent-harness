@@ -19,16 +19,38 @@ from .maple_summons import SUMMON_KEYS
 from .win32_input import WIN32_VK_MAP
 
 
+def jump_offset(view, layer):
+    """Nearest relevant tag in the calibrated 1024x768 client, relative to the player."""
+    if not view.player or layer == "same":
+        return None
+    x, y = view.player
+    offsets = [(u + 42 - x, v + 20 - y) for u, v in getattr(view, "tags", ())]
+    if layer == "above":
+        offsets = [(dx, dy) for dx, dy in offsets if dy < -85]
+    elif layer == "below":
+        offsets = [(dx, dy) for dx, dy in offsets if dy > 85]
+    return min(offsets, key=lambda p: p[0]**2 + p[1]**2, default=None)
+
+
 def preferred_skills(view, available, layer):
-    relevant = set()
     if layer == "same":
-        relevant = {"attack_" + side for side in view.targets}
-    elif layer in ("above", "below"):
-        relevant = {"wings" if layer == "above" else "drop_through"}
-        if not relevant.intersection(available) and view.player:
-            for x, _ in view.tags:
-                relevant.add("jump_left" if x+42 < view.player[0] else "jump_right")
-    return relevant
+        return {"attack_" + side for side in view.targets}
+    offered = set(available)
+    vertical = {"above": "wings", "below": "drop_through"}.get(layer)
+    if layer == "above" and "wings" in offered and view.obs.player_state.get("takeoffs"):
+        if view.obs.player_state.get("upper_landing"):
+            return {"wings"}
+    offset = jump_offset(view, layer)
+    if offset:
+        dx, dy = offset
+        lateral = "jump_left" if dx < 0 else "jump_right"
+        # Prefer crossing toward an offset platform, even with W available.
+        # These distances rank proposals only. The model must see a landing.
+        if abs(dx) >= 180 and lateral in offered:
+            return {lateral}
+        if layer == "above" and abs(dx) < 90 and abs(dy) <= 145 and "double_jump" in offered:
+            return {"double_jump"}
+    return {vertical} if vertical in offered else set()
 
 
 def digest(paths):
@@ -226,6 +248,8 @@ class Profile:
                     "lateral_landings", ("left", "right")):
                 continue
             if name == "wings" and view.obs.player_state.get("upper_landing") is False:
+                continue
+            if name == "drop_through" and view.obs.player_state.get("lower_landing") is False:
                 continue
             if name == "expand_tracker" and view.tracker != "collapsed":
                 continue

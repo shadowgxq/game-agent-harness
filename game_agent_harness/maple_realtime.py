@@ -10,9 +10,15 @@ import numpy as np
 from .agent_context import hud
 from .agent_store import encode
 from .maple_combat import combat_hint
-from .maple_profile import preferred_skills
+from .maple_profile import jump_offset, preferred_skills
 from .maple_progress import ATTACKS
 from .worker import WorkerError
+
+
+JUMP_GUIDE = (
+    "同层近敌先攻击。远处或斜向目标有可见落点时，jump_left/jump_right 为按住对应方向连按两次空格。"
+    "原地短连跳用 double_jump，正上方高台用 wings，短距离走路。"
+)
 
 
 class VisualHistory:
@@ -39,6 +45,11 @@ class VisualHistory:
             tag_layer=view.tag_layer,
             minimap_xy=view.xy,
         )
+        if offset := jump_offset(view, view.tag_layer):
+            state["target_offset_px"] = dict(dx=offset[0], dy=offset[1])
+        for key in ("walk_limits", "upper_landing", "lower_landing", "lateral_landings", "avoid_jumps"):
+            if key in readings:
+                state[key] = readings[key]
         if len(view.targets) > 1:
             state["nearest_dx_px"] = {
                 side: min(abs(x + 42 - view.player[0]) for x, _ in tags)
@@ -191,7 +202,8 @@ def prompt_for(plan, state, snapshot, feedback, fields, view, *, sequence=False)
     else:
         lines.append(
             "每个选项冒号前是必须看见的依据。near=同层近敌方向，land=可见落点方向，path=同层可走，drop=可见掉落，rise=原地向上跳有明确用途。"
-            + ("根据 minimap_xy 和 rune_xy 的距离选择移动或跳跃，只考虑通往石碑的可见落点。"
+            + ("站稳且画面清晰时补放已到期的召唤。" if plan.get("summon_due") else
+               "根据 minimap_xy 和 rune_xy 的距离在同层短走靠近石碑。"
                if state.get("rune_xy") else "优先攻击同层近敌。目标异层时选可达平台。宠物不是怪物。")
         )
         lines.append(
@@ -205,8 +217,10 @@ def prompt_for(plan, state, snapshot, feedback, fields, view, *, sequence=False)
             "只输出JSON。risk: clear 正常游戏含战斗，warning 系统警告，obstructed 弹窗菜单，unknown 无法辨认。"
             "footing: standing 站稳，airborne 腾空，unknown 看不清。chunk: 选择符合可见依据的完整动作块，@后为本块毫秒上限，无法判断选wait。"
         )
-    if state.get("rune_xy"):
+    if plan.get("summon_due") or state.get("rune_xy") or state.get("approach"):
         return "\n".join(lines)
+    if any(o.skill in ("jump_left", "jump_right", "double_jump") for o in snapshot.options):
+        lines.append(JUMP_GUIDE)
     preferred = preferred_skills(view, (o.skill for o in snapshot.options), view.tag_layer)
     priority = [
         code

@@ -19,6 +19,10 @@ def observation(state):
             result[key] = list(state[key])
     if state.get("minimap_xy"):
         result["minimap_xy"] = list(state["minimap_xy"])
+    for key in ("walk_limits", "upper_landing", "lower_landing", "lateral_landings",
+                "takeoffs", "avoid_jumps", "active_summons"):
+        if key in state:
+            result[key] = state[key]
     if "visual" in state:
         result["visual"] = dict(state["visual"])
     if "inspection" in state:
