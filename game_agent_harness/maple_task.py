@@ -56,6 +56,7 @@ from .observer_model import LocalObserverModel
 from .risk_guard import RiskGuard
 from .task_input import TaskInput, check_window, preflight_input
 from .window_locator import (
+    WindowInfo,
     enable_per_monitor_dpi_awareness,
     list_visible_windows,
     maple_window,
@@ -1657,6 +1658,7 @@ def add_task_arguments(task):
     task.add_argument("--control-stdin", action="store_true")
     task.add_argument("--seconds", type=int, default=0, help="Training time limit in seconds, 0 for continuous training")
     task.add_argument("--focus-timeout", type=int, default=10)
+    task.add_argument("--focus-requested", action="store_true", help="The launcher already requested initial focus")
     task.add_argument("--no-auto-focus", action="store_true",
                       help="Wait for the selected game without requesting foreground")
     task.add_argument("--window-hwnd", type=int)
@@ -1706,7 +1708,7 @@ def task_foreground(args, command, *, prepared=None):
     target = prepared or maple_window(list_visible_windows(), args.window_hwnd, args.window_pid)
     if reason := command():
         raise ValueError(reason)
-    if prepared is None and not args.no_auto_focus:
+    if prepared is None and not args.no_auto_focus and not getattr(args, "focus_requested", False):
         request_maple_foreground(target)
 
     def waiting():
@@ -1727,6 +1729,7 @@ def task_foreground(args, command, *, prepared=None):
 RESIDENT_RECHECK = frozenset({
     "focus_lost", "keyboard_focus_lost", "stale_observation", "unreadable_hud",
     "gesture_interrupted", "text_input", "window_busy", "unknown_modal", "worker_timeout", "visible_warning",
+    "window_changed",
 })
 RESIDENT_END = frozenset({"stop", "pause", "manual_takeover", "completed", "time_limit", "observed"})
 
@@ -1755,13 +1758,24 @@ def wait_for_game_return(target, command, *, auto_focus, settle=0.5):
     stable = None
     request_at = time.monotonic() + 1.0 if auto_focus else None
     while True:
-        reason = command() or check_window(target, gameplay_only=True)
-        if reason not in (None, "focus_lost", "keyboard_focus_lost", "text_input", "window_busy"):
+        if reason := command():
             return reason
         try:
             current = maple_window(list_visible_windows(), target.hwnd, target.pid)
         except ValueError:
             return "window_changed"
+        reason = check_window(current, gameplay_only=True)
+        if reason == "manual_takeover":
+            return reason
+        if current.minimized:
+            reason = "focus_lost"
+        elif (current.width, current.height) != (target.width, target.height):
+            return "window_changed"
+        elif current != target:
+            # A move invalidates all previous coordinates and the stability timer.
+            target, stable = current, None
+        if reason not in (None, "focus_lost", "keyboard_focus_lost", "text_input", "window_busy"):
+            return reason
         if reason or current.minimized:
             stable = None
             if reason == "focus_lost" and request_at is not None and time.monotonic() >= request_at:
@@ -1771,12 +1785,10 @@ def wait_for_game_return(target, command, *, auto_focus, settle=0.5):
                     return str(exc)
                 print(json.dumps({"kind": "focus_requested"}), flush=True)
                 request_at = None
-        elif current != target:
-            return "window_changed"
         elif stable is None:
             stable = time.monotonic()
         elif time.monotonic() - stable >= settle:
-            return None
+            return current
         time.sleep(0.05)
 
 
@@ -1828,12 +1840,12 @@ def run_task(args, *, model_owner=None):
 
             recorder = DecisionRecorder(Path("data/raw/decisions"), sid, task_id or sid)
         keys = frozenset(profile.bindings.values()) | (profile.rune_keys if not recorder else frozenset())
-        points = frozenset({scene.click}) if "expand_tracker" in profile.descriptions else frozenset()
         remaining = args.seconds
         resuming = args.resume and task_id is not None
         cursor = 0
         settle = 0.5
         while True:
+            points = frozenset({scene.click}) if "expand_tracker" in profile.descriptions else frozenset()
             backend = (
                 TaskInput(
                     target,
@@ -1895,12 +1907,19 @@ def run_task(args, *, model_owner=None):
             settle = 0.5 if report["frames"] >= 90 else min(5, settle * 2)
             reason = report["reason"]
             if action == "recheck":
-                reason = wait_for_game_return(target, command, auto_focus=not args.no_auto_focus, settle=settle)
-                if not reason:
+                ready = wait_for_game_return(target, command, auto_focus=not args.no_auto_focus, settle=settle)
+                if isinstance(ready, WindowInfo):
+                    reason = None
+                    if ready != target:
+                        scene.relocate(ready)
+                        target = ready
+                        print(json.dumps({"kind": "window_recaptured", "region": target.region}), flush=True)
                     try:
                         profile.check()
                     except (RuntimeError, ValueError, OSError) as exc:
                         reason = str(exc)
+                else:
+                    reason = ready
             if reason:
                 if reason not in RESIDENT_END:
                     reason = hold_for_operator(target, command, reason)

@@ -250,7 +250,7 @@ def test_resident_reacquires_once_and_requires_stable_foreground(monkeypatch, au
             return "focus_lost"
 
     monkeypatch.setattr(maple_task, "check_window", check)
-    assert maple_task.wait_for_game_return(GAME, lambda: None, auto_focus=auto_focus) is None
+    assert maple_task.wait_for_game_return(GAME, lambda: None, auto_focus=auto_focus) == GAME
     assert now[0] >= 2.5
     assert calls == ([GAME] if auto_focus else [])
 
@@ -259,6 +259,7 @@ def test_resident_reacquires_once_and_requires_stable_foreground(monkeypatch, au
 def test_resident_honors_exit_without_requesting_focus(monkeypatch, reason):
     monkeypatch.setattr(maple_task, "request_maple_foreground", lambda _: pytest.fail("unexpected request"))
     monkeypatch.setattr(maple_task, "check_window", lambda *a, **kw: reason)
+    monkeypatch.setattr(maple_task, "list_visible_windows", lambda: [GAME])
     command = reason if reason in ("stop", "pause") else None
     assert maple_task.wait_for_game_return(GAME, lambda: command, auto_focus=True) == reason
 
@@ -272,9 +273,27 @@ def test_resident_needs_verified_release_before_rechecking(reason):
 
 def test_resident_preserves_hard_stop_without_rearming(monkeypatch):
     assert maple_task.resident_action({"reason": "manual_takeover", "released": True}) == "end"
-    for reason in ("map_changed", "window_changed", "release_unconfirmed", "worker_stop"):
+    for reason in ("map_changed", "release_unconfirmed", "worker_stop"):
         assert maple_task.resident_action({"reason": reason, "released": True}) == "hold"
     faults = iter(["window_changed", None, "manual_takeover"])
     monkeypatch.setattr(maple_task, "check_window", lambda *a, **kw: next(faults))
     monkeypatch.setattr(maple_task.time, "sleep", lambda _: None)
     assert maple_task.hold_for_operator(GAME, lambda: None, "map_changed") == "manual_takeover"
+
+
+def test_resident_recaptures_only_a_moved_original_window(monkeypatch):
+    from game_agent_harness.maple_scene import MapleScene
+
+    initial = replace(GAME, region=(0, 0, 1024, 768))
+    moved = replace(initial, region=(100, 50, 1124, 818))
+    scene = MapleScene(initial, resources=True)
+    windows = [moved]
+    monkeypatch.setattr(maple_task, "list_visible_windows", lambda: windows)
+    monkeypatch.setattr(maple_task, "check_window", lambda target, **kw: None)
+    monkeypatch.setattr(maple_task.time, "sleep", lambda _: None)
+    ready = maple_task.wait_for_game_return(initial, lambda: None, auto_focus=True, settle=0)
+    scene.relocate(ready)
+    assert scene.window == moved and scene.region == moved.region and scene.click == (309, 63)
+    for changed in (replace(moved, hwnd=999), replace(moved, pid=123), replace(moved, region=(0, 0, 800, 600))):
+        windows[:] = [changed]
+        assert maple_task.wait_for_game_return(moved, lambda: None, auto_focus=True, settle=0) == "window_changed"

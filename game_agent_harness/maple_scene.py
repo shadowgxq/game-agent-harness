@@ -129,6 +129,17 @@ class MapleScene:
             target.region if resources else (x, y, x + target.width * 3 // 4, y + target.height * 3 // 4)
         )
 
+    def relocate(self, target: WindowInfo):
+        """Update only screen coordinates after closing capture and releasing input."""
+        old = self.window
+        if (not self.resources or target.minimized or not old.pid
+                or (target.pid, target.hwnd, target.title, target.width, target.height)
+                != (old.pid, old.hwnd, old.title, old.width, old.height)):
+            raise TaskStop("window_changed")
+        self.window = target
+        self.region = target.region
+        self.click = (self.region[0] + self.point[0], self.region[1] + self.point[1])
+
     def _tracker(self, hud):
         white = hud.min(axis=2) > 210
         if white[4:17, 20:119].sum() < 85:

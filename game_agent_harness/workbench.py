@@ -895,7 +895,7 @@ class Workbench:
             if focus_target is not None:
                 # Request from the foreground UI, before the child starts loading the model.
                 request_maple_foreground(focus_target)
-                argv = [*argv, "--no-auto-focus"]
+                argv = [*argv, "--focus-requested" if "--stay-resident" in argv else "--no-auto-focus"]
                 self.write("已请求将所选游戏切到前台，正在核对窗口和键盘焦点。\n", "muted")
             if "--record-gameplay" in argv and "--allow-admin-controls" in argv:
                 extra_env = self.demo_controls.begin(self.root.winfo_id(), self.observation.target)
@@ -1084,6 +1084,11 @@ class Workbench:
                                  "feedback":"战况", "choice":"Qwen 决策", "discard":"已废弃"}.get(record.get("kind"))
                         if kind == "waiting_focus" and record.get("resident"):
                             label = "已松键，等待游戏恢复前台"
+                        elif kind == "resident_hold":
+                            job.phase = "等待人工处理"
+                            label = "任务常驻，输入暂停，按 F12 退出"
+                        elif kind == "window_recaptured":
+                            label = "已重新捕获原游戏窗口"
                         elif kind == "focus_requested":
                             label = "已请求自动前置"
                         elif kind == "focus_restored":

@@ -377,7 +377,8 @@ def test_maple_requests_focus_once_after_consent_even_if_minimized(desktop, monk
     desktop.run()
     target, argv = calls
     assert target == game
-    assert {"--no-auto-focus", "--window-hwnd=30", "--window-pid=41"} <= set(argv)
+    assert {"--focus-requested", "--window-hwnd=30", "--window-pid=41"} <= set(argv)
+    assert "--no-auto-focus" not in argv
     assert ("--task-id=abc" in argv) == resume
 
 
