@@ -48,9 +48,8 @@ ALLOWED_CAPTURE_BACKENDS = frozenset(
 
 ALLOWED_CAPTURE_SOURCES = frozenset({"os_screen", "recorded_frames", "fixture"})
 ALLOWED_MODES = frozenset({"observe", "replay", "live"})
-ALLOWED_ENVIRONMENT_KINDS = frozenset({"single_player", "sandbox", "offline_recording"})
+ALLOWED_ENVIRONMENT_KINDS = frozenset({"single_player", "sandbox", "offline_recording", "maplestory_n_window"})
 ALLOWED_INPUT_BACKENDS = frozenset({"fake", "sendinput_win32"})
-ALLOWED_MANAGER_PROVIDERS = frozenset({"fixture", "openai"})
 ALLOWED_POLICY_DIVERSITY_MODES = frozenset({"deterministic", "seeded_sandbox"})
 
 RUNTIME_SCHEMA: dict[str, Any] = {
@@ -117,16 +116,10 @@ RUNTIME_SCHEMA: dict[str, Any] = {
         "checkpoint_manifest": (str, type(None)),
     },
     "manager": {
-        "provider": str,
-        "model": (str, type(None)),
-        "model_env": (str, type(None)),
-        "reasoning_effort": (str, type(None)),
-        "reasoning_effort_env": (str, type(None)),
-        "review_check_s": int,
-        "deadline_ms": int,
-        "max_output_tokens": int,
-        "max_inflight": int,
-        "automatic_retries": int,
+        "sol": str, "luna": str, "research": str,
+        "review_check_s": int, "deadline_ms": int, "plan_ttl_s": int,
+        "search_timeout_s": int, "search_queries": int,
+        "search_cooldown_s": int, "search_sources": int,
     },
     "risk_guard": {
         "required": bool,
@@ -488,7 +481,18 @@ def _validate_runtime_invariants(cfg: Mapping[str, Any]) -> None:
     if mode == "observe" and live_input:
         raise ConfigError("live_input=true is forbidden when mode='observe'")
 
+    if env["kind"] == "maplestory_n_window":
+        if (cfg["profile"] != "maplestory_n_task" or env["game_id"] != "maplestory_n"
+                or capture["source"] != "os_screen"
+                or capture["backend"] != "dxcam_desktop_duplication"
+                or (live_input and (mode != "live" or input_backend != "sendinput_win32"
+                                    or not env["authorization_reference"]))
+                or (not live_input and input_backend != "fake")):
+            raise ConfigError("Invalid MapleStory N window session")
+
     if live_input:
+        if env["kind"] != "maplestory_n_window" and "maplestory" in env["game_id"].casefold():
+            raise ConfigError("MapleStory live input requires a dedicated window task session")
         if env["kind"] not in allowed_live_kinds:
             raise ConfigError(
                 f"environment.kind={env['kind']!r} is not permitted for live_input"
@@ -519,12 +523,11 @@ def _validate_runtime_invariants(cfg: Mapping[str, Any]) -> None:
         raise ConfigError("runtime.max_observation_age_ms and input_lease_ms must be > 0")
 
     mgr = cfg["manager"]
-    if mgr["provider"] not in ALLOWED_MANAGER_PROVIDERS:
-        raise ConfigError(
-            f"Invalid manager.provider {mgr['provider']!r}; allowed: {sorted(ALLOWED_MANAGER_PROVIDERS)}"
-        )
-    if mgr["max_inflight"] < 1:
-        raise ConfigError("manager.max_inflight must be >= 1")
+    for key, value in mgr.items():
+        if (isinstance(value, str) and not value.strip()) or (type(value) is int and value < 1):
+            raise ConfigError(f"Invalid manager.{key}")
+    if mgr["plan_ttl_s"] * 1000 <= mgr["deadline_ms"]:
+        raise ConfigError("Plan lifetime must exceed review deadline")
 
     budget = cfg["budget"]
     if budget["max_session_usd"] < 0 or budget["max_calls_rolling_hour"] < 0:

@@ -427,7 +427,7 @@ class SkillChoiceSample:
         return self.label["choice"]
 
     def is_multichoice(self, passive_skills: Sequence[str] = ("wait_and_observe", "request_review", "stop")) -> bool:
-        """True if at least two active (non-wait/ask/stop) candidates are present."""
+        """True if at least two active (non-wait/request_review/stop) candidates are present."""
         passive = set(passive_skills)
         active_count = sum(1 for c in self.candidates if c.skill not in passive)
         return active_count >= 2

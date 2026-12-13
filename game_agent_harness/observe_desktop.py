@@ -1,24 +1,57 @@
 """Read-only Windows observation window. Captures only on request, with no input backend."""
 from __future__ import annotations
 
+import base64
+import json
+import time
+import tkinter as tk
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 from threading import Event
-from typing import Callable
-import argparse
-import time
-import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from game_agent_harness.capture import CaptureError, CapturedFrame, WindowsDesktopCaptureSource
+from game_agent_harness.capture import (
+    CapturedFrame,
+    CaptureError,
+    WindowsDesktopCaptureSource,
+)
 from game_agent_harness.clock import SystemClock
-from game_agent_harness.contracts import CandidateOption, CandidateSnapshot, Observation, Plan
+from game_agent_harness.contracts import (
+    CandidateOption,
+    CandidateSnapshot,
+    Observation,
+    Plan,
+)
 from game_agent_harness.observer_model import LocalObserverModel, ModelStartupError
-from game_agent_harness.worker import LlamaCppWorkerClient, WorkerDeadlineError, WorkerError
-from game_agent_harness.window_locator import WindowInfo, list_visible_windows
+from game_agent_harness.window_locator import (
+    MAPLE_TITLE,
+    WindowInfo,
+    foreground_window,
+    list_visible_windows,
+    resolve_window,
+)
+
+WINDOW_STATES = {
+    "loading_model": "正在加载本机 Qwen…",
+    "waiting_focus": "等待目标窗口回到前台",
+    "window_missing": "窗口已断开，等待原进程重建窗口",
+    "minimized": "窗口已最小化，请还原并切回前台",
+    "outside_display": "请将窗口完整移至主屏",
+    "waiting_frame": "已连接，正在等待新画面",
+    "window_changed": "窗口位置或尺寸变化，正在重新捕获",
+    "capture_error": "采集失败，正在重试，请检查主屏范围",
+    "connected": "已连接 · 前台",
+}
+
+from game_agent_harness.worker import (
+    LlamaCppWorkerClient,
+    WorkerDeadlineError,
+    WorkerError,
+)
 
 DEFAULT_WORKER_URL = 'http://127.0.0.1:8080/v1/chat/completions'
 OPTIONS = (
@@ -137,10 +170,15 @@ class Observer:
 
 
 class ObservationWindow:
-    def __init__(self, root: tk.Tk, observer: Observer, *, window_provider=list_visible_windows):
+    def __init__(self, root: tk.Misc, observer: Observer, *, window_provider=list_visible_windows,
+                 on_live=None, on_stop=None, on_state=None, focus_provider=foreground_window):
         self.root = root
         self.observer = observer
         self.window_provider = window_provider
+        self.focus_provider = focus_provider
+        self.target = self.last_target = None
+        self.manual = False
+        self.on_target = self.on_preview = None
         self.windows: list[WindowInfo] = []
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='local-observer')
         self.pending: Future | None = None
@@ -148,24 +186,21 @@ class ObservationWindow:
         self.photo: ImageTk.PhotoImage | None = None
         self.closing = False
         self.operation = ''
-        root.title('冒险岛 · 本地观察台')
-        root.geometry('1020x590')
-        root.minsize(850, 500)
-        root.protocol('WM_DELETE_WINDOW', self.close)
+        self.on_live, self.on_stop, self.on_state = on_live, on_stop, on_state
+        self.live_running = False
+        self.busy_elsewhere = False
         style = ttk.Style(root)
-        style.configure('Title.TLabel', font=('Microsoft YaHei UI', 21, 'bold'))
         style.configure('Section.TLabel', font=('Microsoft YaHei UI', 12, 'bold'))
         style.configure('Error.TLabel', foreground='#a52626')
         panel = ttk.Frame(root, padding=20)
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(2, weight=1)
-        ttk.Label(panel, text='冒险岛 · 本地观察台', style='Title.TLabel').grid(row=0, column=0, sticky='w')
-        ttk.Label(panel, text='只读 · 单帧 · 不接管键鼠').grid(row=1, column=0, sticky='w', pady=(2, 14))
         left = ttk.LabelFrame(panel, text='截图预览', padding=12)
         left.grid(row=2, column=0, sticky='nsew', padx=(0, 12))
         self.preview = ttk.Label(left, text='还没有截取画面', anchor='center')
         self.preview.pack(expand=True, fill='both')
+        self.preview.configure(background='#eef4f8', foreground='#576c82')
         self.size = ttk.Label(left, text='选择窗口后自动填入客户区坐标，也可手动调整。', wraplength=460)
         self.size.pack(anchor='w', pady=(8, 0))
         right = ttk.LabelFrame(panel, text='单步操作', padding=12)
@@ -186,82 +221,161 @@ class ObservationWindow:
             button.grid(row=0, column=column, padx=(0, 5))
         self.video_button = ttk.Button(controls, text='分析录像…', command=self.start_video)
         self.video_button.grid(row=1, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        self.live_start_button = ttk.Button(controls, text='运行实时观察', command=self.start_live_observe)
+        self.live_start_button.grid(row=2, column=0, padx=(0, 5), pady=(7, 0))
+        self.live_stop_button = ttk.Button(controls, text='停止', command=self.on_stop, state='disabled')
+        self.live_stop_button.grid(row=2, column=1, padx=(0, 5), pady=(7, 0))
+        self.goal = tk.StringVar(root)
+        ttk.Label(controls, text="观察目标（可选）").grid(row=4, columnspan=3, sticky="w", pady=(8, 2))
+        ttk.Entry(controls, textvariable=self.goal).grid(row=5, columnspan=3, sticky="ew")
         window_row = ttk.Frame(right)
         window_row.grid(row=0, column=0, columnspan=4, sticky='ew', pady=(0, 8))
         self.window_selector = ttk.Combobox(window_row, state='readonly', width=30)
         self.window_selector.pack(side='left', fill='x', expand=True)
         self.window_selector.bind('<<ComboboxSelected>>', self.select_window)
-        ttk.Button(window_row, text='刷新窗口', command=self.refresh_windows).pack(side='left', padx=(6, 0))
-        self.status = ttk.Label(right, text='等待手动截取或选择离线录像', wraplength=275)
+        self.refresh_button = ttk.Button(window_row, text='重新捕获', command=self.refresh_windows)
+        self.refresh_button.pack(side='left', padx=(6, 0))
+        self.manual_button = ttk.Button(right, text='手动坐标', command=self.manual_region)
+        self.manual_button.grid(row=5, column=1, columnspan=2, sticky='w')
+        self.status = ttk.Label(right, text='选择目标窗口后可启动实时观察', wraplength=290)
         self.status.grid(row=7, columnspan=4, sticky='w', pady=(0, 12))
         ttk.Separator(right).grid(row=8, columnspan=4, sticky='ew', pady=(0, 12))
         ttk.Label(right, text='模型诊断', style='Section.TLabel').grid(row=9, columnspan=4, sticky='w')
         ttk.Label(right, text='候选：游戏场景 / 菜单或覆盖层 / 无法判断', wraplength=275).grid(row=10, columnspan=4, sticky='w')
         self.result = ttk.Label(right, text='模型结果：—', wraplength=275)
         self.result.grid(row=11, columnspan=4, sticky='w', pady=(8, 12))
-        ttk.Label(right, text='没有游戏场景标定。分类不是安全判断，也不会触发动作。截图仅在内存中，只有点击分析才会发送到本机模型。', wraplength=275).grid(row=12, columnspan=4, sticky='w')
+        ttk.Label(right, text='单帧分析和实时观察仅使用本机模型。实时观察使用 FakeInput。', wraplength=275).grid(row=12, columnspan=4, sticky='w')
         self.refresh_buttons()
         self.refresh_windows()
 
-    def refresh_windows(self) -> None:
+    def refresh_windows(self, *, auto_maple=False):
+        if self.pending or self.busy_elsewhere or self.closing:
+            return
         try:
-            self.windows = self.window_provider()
+            windows = self.window_provider()
         except (OSError, AttributeError) as exc:
-            self.windows = []
+            self.bind_window([], None)
             self.message(str(exc), error=True)
-        self.window_selector.configure(values=[str(window) for window in self.windows])
-        if self.windows:
-            self.window_selector.set('请选择目标窗口')
-            self.message(f'发现 {len(self.windows)} 个可见窗口。请选择目标窗口后截图。')
+            return
+        window = resolve_window(windows, self.last_target, reconnect=True) if self.last_target else None
+        if auto_maple and self.last_target is None and not self.manual:
+            matches = [w for w in windows if w.title == MAPLE_TITLE]
+            window = matches[0] if len(matches) == 1 else None
+        self.bind_window(windows, window)
+        return window
+
+    def bind_window(self, windows, window):
+        changed = self.target != window
+        self.target = window
+        self.windows = windows
+        self.window_selector.configure(values=[str(w) for w in windows])
+        if window:
+            self.window_selector.current(windows.index(window))
+            self.last_target, self.manual = window, False
+            self.apply_window_region(window)
+            self.message('窗口已最小化，请还原。' if window.minimized else '已定位客户区。截图时请将目标切到前台。')
         else:
-            self.window_selector.set('未发现可选窗口')
+            self.window_selector.set('手动坐标' if self.manual else '请选择目标窗口')
+            if not self.manual:
+                self.set_region(())
+                self.size.configure(text='请选择目标窗口，或点击「手动坐标」。')
+            self.message('窗口已断开，请重新选择。' if self.last_target else '请选择目标窗口。', error=bool(self.last_target))
+        if changed or not window:
+            self.discard_frame()
+        self.refresh_buttons()
+        if self.on_target:
+            self.on_target(window)
 
-    def select_window(self, _event=None) -> None:
+    def select_window(self, _event=None):
         index = self.window_selector.current()
-        if 0 <= index < len(self.windows):
-            self.apply_window_region(self.windows[index])
+        if not self.busy_elsewhere and not self.pending and 0 <= index < len(self.windows):
+            self.bind_window(self.windows, self.windows[index])
 
-    def apply_window_region(self, window: WindowInfo) -> None:
-        left, top, right, bottom = window.region
-        for field, value in zip(self.fields[:4], (left, top, right, bottom)):
+    def manual_region(self):
+        self.last_target, self.manual = None, True
+        self.bind_window(self.windows, None)
+        self.set_region((0, 0, 640, 360))
+        self.message('手动截取主屏固定区域，不跟随窗口。')
+
+    def set_region(self, region):
+        for i, field in enumerate(self.fields[:4]):
+            field.configure(state='normal')
             field.delete(0, 'end')
-            field.insert(0, str(value))
-        self.size.configure(text=f'已选：{window.title} · 客户区 {window.width}×{window.height}')
+            if region:
+                field.insert(0, str(region[i]))
+            if not self.manual:
+                field.configure(state='readonly')
+
+    def apply_window_region(self, window: WindowInfo):
+        self.set_region(() if window.minimized else window.region)
+        self.size.configure(text=f'已选：{window}')
+
+    def discard_frame(self):
+        self.frame = self.photo = None
+        self.preview.configure(image='', text='还没有截取画面')
+        self.result.configure(text='模型结果：—')
+        if self.on_preview:
+            self.on_preview(None)
 
     def message(self, text: str, *, error: bool = False) -> None:
         self.status.configure(text=text, style='Error.TLabel' if error else 'TLabel')
 
     def refresh_buttons(self) -> None:
-        busy = self.pending is not None or self.closing
-        for button in (self.capture_button, self.video_button):
+        live_running = self.live_running
+        busy = self.pending is not None or live_running or self.closing or self.busy_elsewhere
+        self.window_selector.configure(state='disabled' if busy else 'readonly')
+        for button in (self.refresh_button, self.manual_button, self.video_button):
             button.configure(state='disabled' if busy else 'normal')
         self.analyze_button.configure(state='normal' if self.frame is not None and not busy else 'disabled')
         can_clear = self.frame is not None or self.result.cget('text') != '模型结果：—'
         self.clear_button.configure(state='normal' if can_clear and not busy else 'disabled')
+        has_window = 0 <= self.window_selector.current() < len(self.windows)
+        can_capture = self.manual or (has_window and not self.windows[self.window_selector.current()].minimized)
+        self.capture_button.configure(state='normal' if can_capture and not busy else 'disabled')
+        self.live_start_button.configure(state='normal' if self.on_live and has_window and not busy else 'disabled')
+        self.live_stop_button.configure(state='normal' if live_running and not self.closing else 'disabled')
 
-    def clear(self) -> None:
-        self.frame = self.photo = None
-        self.preview.configure(image='', text='还没有截取画面')
-        index = self.window_selector.current()
-        if 0 <= index < len(self.windows):
-            self.apply_window_region(self.windows[index])
-        else:
-            self.size.configure(text='可手动输入主显示器像素坐标，或刷新可见窗口列表。')
-        self.result.configure(text='模型结果：—')
+    def clear(self):
+        self.discard_frame()
+        if self.target and not self.manual and self.window_selector.current() >= 0:
+            self.apply_window_region(self.target)
         self.message('已清空。')
         self.refresh_buttons()
 
-    def start_capture(self) -> None:
-        if self.pending or self.closing:
+    def capture_window(self, target, delay):
+        if self.observer.cancelled.wait(delay):
+            raise CaptureError('截图已取消。')
+
+        def current():
+            window = resolve_window(self.window_provider(), target)
+            if not window or window.minimized or self.focus_provider() != window.hwnd:
+                raise CaptureError('窗口已关闭、最小化或不在前台，请重新捕获。')
+            return window
+
+        window = current()
+        region, _ = validate_region([*map(str, window.region), '0'])
+        frame = self.observer.take_frame(region, 0)
+        if current() != window:
+            raise CaptureError('截图期间窗口发生变化，已丢弃画面。')
+        return frame, window
+
+    def start_capture(self):
+        if self.pending or self.closing or self.busy_elsewhere:
+            return
+        target = None if self.manual else self.refresh_windows()
+        if not self.manual and (not target or target.minimized):
             return
         try:
             region, delay = validate_region([entry.get() for entry in self.fields])
         except ValueError as exc:
             self.message(str(exc), error=True)
             return
-        self.clear()
-        self.message(f'{delay} 秒后截取，可切回游戏。请避开敏感内容。')
-        self.submit('capture', lambda: self.observer.take_frame(region, delay))
+        self.discard_frame()
+        self.message(f'{delay} 秒后截取，请切回目标窗口并避开敏感内容。')
+        if target:
+            self.submit('capture', lambda: self.capture_window(target, delay))
+        else:
+            self.submit('capture', lambda: (self.observer.take_frame(region, delay), None))
 
     def start_analysis(self) -> None:
         frame = self.frame
@@ -282,9 +396,66 @@ class ObservationWindow:
         self.message('正在抽样分析录像；首次需要加载本机模型…')
         self.submit('video', lambda: self.observer.analyze_video(path))
 
+    def start_live_observe(self) -> None:
+        target = self.refresh_windows()
+        if self.on_live and target:
+            self.on_live(target)
+
+    def show_bitmap(self, bitmap):
+        if self.on_preview:
+            self.on_preview(bitmap.copy())
+        width = self.preview.winfo_width()
+        bitmap.thumbnail((min(585, width) if width > 1 else 585, 400))
+        self.photo = ImageTk.PhotoImage(bitmap, master=self.root)
+        self.preview.configure(image=self.photo, text='')
+
+    def live_event(self, line: str) -> str:
+        """Return a log line without including any preview pixels."""
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return '预览数据不完整，已丢弃。\n' if 'preview_png_base64' in line else line
+        if not isinstance(event, dict):
+            return line
+        image_b64 = event.pop('preview_png_base64', None)
+        if event.get('type') == 'window':
+            state = event.get('state')
+            if state != 'connected':
+                self.discard_frame()
+            elif self.target and event.get('region'):
+                window = WindowInfo(event['hwnd'], self.target.title, tuple(event['region']), self.target.pid)
+                windows = [w for w in self.windows if w.hwnd not in (window.hwnd, self.target.hwnd)]
+                self.bind_window([window, *windows], window)
+            self.message(WINDOW_STATES.get(state, state))
+        elif event.get('type') == 'preview':
+            if image_b64:
+                with Image.open(BytesIO(base64.b64decode(image_b64))) as bitmap:
+                    self.show_bitmap(bitmap)
+            self.message(f"仅预览 · 第 {event.get('tick')} 帧 · 未调用模型")
+            return ''
+        elif event.get('type') == 'armed':
+            self.message(f"运行中 · 规划器 {event.get('manager_model') or event.get('manager_provider')} · {event.get('plan_goal', '')}")
+        elif event.get('type') == 'tick':
+            if image_b64:
+                with Image.open(BytesIO(base64.b64decode(image_b64))) as bitmap:
+                    self.show_bitmap(bitmap)
+            self.result.configure(text=(
+                f"第 {event.get('tick')} 帧 · {event.get('guard_state')}\n"
+                f"Qwen 选择：{event.get('worker_choice') or event.get('worker_status') or '等待结果'}"
+            ))
+            self.message(f"实时观察「{event.get('window_title')}」· 未发送系统输入")
+        elif event.get('status'):
+            self.result.configure(text=(
+                f"结束 · 帧数 {event.get('frames_processed')} · 停止原因 {event.get('stop_event')}\n"
+                f"Qwen 有效选择 {sum(row.get('status') == 'ok' for row in event.get('worker_audit', []))}"
+            ))
+        return json.dumps(event, ensure_ascii=False) + '\n'
+
     def submit(self, operation: str, task: Callable) -> None:
         self.operation = operation
         self.pending = self.executor.submit(task)
+        if self.on_state:
+            self.on_state()
         self.refresh_buttons()
         self.root.after(45, self.poll)
 
@@ -301,12 +472,15 @@ class ObservationWindow:
             return
         try:
             result = future.result()
-            if self.operation == 'capture':
+            if self.operation == 'model':
+                self.message(f'本机模型已启动 · {result}')
+            elif self.operation == 'capture':
+                result, window = result
+                if window and window != self.target:
+                    self.bind_window([window, *[w for w in self.windows if w.hwnd != window.hwnd]], window)
                 with Image.open(BytesIO(result.raw_bytes)) as bitmap:
-                    bitmap.thumbnail((585, 400))
-                    self.photo = ImageTk.PhotoImage(bitmap, master=self.root)
+                    self.show_bitmap(bitmap)
                 self.frame = result
-                self.preview.configure(image=self.photo, text='')
                 self.size.configure(text=f'{result.width} × {result.height} · 单帧保存在内存中')
                 self.message('已截取。确认画面没有敏感内容后再点击分析。')
             elif self.operation == 'video':
@@ -326,9 +500,13 @@ class ObservationWindow:
             if self.operation == 'video':
                 self.message(str(exc) if isinstance(exc, CaptureError) else '无法读取录像，请尝试本地 MP4 或 AVI。', error=True)
             else:
-                self.message('未取得有效画面。确认桌面可见、坐标位于主输出内，并尝试让游戏画面更新。', error=True)
+                if self.operation == 'capture' and not self.manual:
+                    self.refresh_windows()
+                self.message(f'未取得有效画面。{exc}', error=True)
         finally:
             self.refresh_buttons()
+            if self.on_state:
+                self.on_state()
 
     def close(self) -> None:
         self.closing = True
@@ -337,28 +515,13 @@ class ObservationWindow:
             self.message('正在等待当前单步操作收尾，不再开始新的操作。')
             self.refresh_buttons()
             return
+        self.finish_close()
+
+    def finish_close(self) -> None:
+        self.observer.cancel_startup()
         self.frame = self.photo = None
         self.executor.shutdown(wait=False, cancel_futures=True)
         try:
             self.observer.close()
         finally:
-            self.root.destroy()
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--worker-url', help='Reuse an existing loopback Worker instead of starting one')
-    args = parser.parse_args()
-    try:
-        if args.worker_url is not None:
-            LlamaCppWorkerClient(url=args.worker_url)  # Refuse remote endpoints before any frame exists.
-        root = tk.Tk()
-    except (WorkerError, ValueError, tk.TclError) as exc:
-        parser.exit(2, f'无法启动观察台：{exc}\n')
-    ObservationWindow(root, Observer(args.worker_url))
-    root.mainloop()
-    return 0
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())
+            self.root.winfo_toplevel().destroy()

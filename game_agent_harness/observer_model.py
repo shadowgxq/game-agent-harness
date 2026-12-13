@@ -18,7 +18,8 @@ class ModelStartupError(WorkerError):
 
 
 class LocalObserverModel:
-    def __init__(self, root: Path | None = None, *, startup_timeout: float = 90):
+    def __init__(self, root: Path | None = None, *, startup_timeout: float = 90, port: int = 0):
+        self.port = port
         self.root = root or Path(__file__).resolve().parents[1]
         self.startup_timeout = startup_timeout
         self.process: subprocess.Popen | None = None
@@ -39,7 +40,7 @@ class LocalObserverModel:
                 raise ModelStartupError(f'缺少本机模型文件：{path.name}。可先使用截图预览。')
         try:
             with socket.socket() as probe:
-                probe.bind(('127.0.0.1', 0))
+                probe.bind(('127.0.0.1', self.port))
                 port = probe.getsockname()[1]
             base = f'http://127.0.0.1:{port}'
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith('LLAMA_ARG_')}

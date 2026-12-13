@@ -44,6 +44,8 @@ class CalibratedEdge:
     skill: str
     key: str
     description: str
+    client_point: tuple[int, int] | None = None
+    target_template: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,13 +125,23 @@ def load_scene_spec_yaml(path: PathLike) -> CalibratedSceneSpec:
 
     edges: list[CalibratedEdge] = []
     for e in raw.get("edges", []):
+        point = e.get("client_point")
+        if e.get("skill") == "click_left":
+            if (not isinstance(point, list) or len(point) != 2
+                    or any(type(v) is not int or not 0 <= v < size for v, size in zip(point, client_size))
+                    or not isinstance(e.get("target_template"), str) or not e["target_template"].strip()):
+                raise SceneConfigError("click_left requires an in-bounds client_point and target_template")
+        elif point is not None:
+            raise SceneConfigError("Only click_left accepts client_point")
         edges.append(
             CalibratedEdge(
                 edge_id=str(e["edge_id"]),
                 from_platform=str(e["from_platform"]),
                 to_platform=str(e["to_platform"]),
                 skill=str(e.get("skill", "traverse_edge")),
-                key=str(e["key"]),
+                key="" if point is not None else str(e["key"]),
+                client_point=tuple(point) if point is not None else None,
+                target_template=e.get("target_template"),
                 description=str(e["description"]),
             )
         )
@@ -334,7 +346,9 @@ class ScenePerception:
                     CandidateOption(
                         id=option_letters[idx],
                         skill=edge.skill,
-                        args={"edge_id": edge.edge_id, "key": edge.key, "target_platform": edge.to_platform},
+                        args={"edge_id": edge.edge_id, "target_platform": edge.to_platform,
+                              **({"client_point": list(edge.client_point)} if edge.client_point is not None
+                                 else {"key": edge.key})},
                         description=edge.description,
                     )
                 )
@@ -354,13 +368,13 @@ class ScenePerception:
                     description="松键并等待可靠新画面",
                 )
             )
-        if "ask" not in existing_ids:
+        if "request_review" not in existing_ids:
             options.append(
                 CandidateOption(
-                    id="ask",
+                    id="request_review",
                     skill="request_review",
                     args={},
-                    description="请求复查当前路线或标定状态",
+                    description="报告路线或标定问题",
                 )
             )
         return tuple(options)

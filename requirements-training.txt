@@ -10,3 +10,8 @@ datasets
 accelerate
 Pillow
 PyYAML
+# The shared CLI imports the loopback client and visual task definitions.
+httpx>=0.27
+numpy
+opencv-python
+tzdata; sys_platform == "win32"

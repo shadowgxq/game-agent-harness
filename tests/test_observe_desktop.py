@@ -1,12 +1,18 @@
-from io import BytesIO
 import time
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
 from game_agent_harness.capture import CapturedFrame
-from game_agent_harness.observe_desktop import AnalysisResult, Observer, ObservationWindow, tk, validate_region
+from game_agent_harness.observe_desktop import (
+    AnalysisResult,
+    ObservationWindow,
+    Observer,
+    tk,
+    validate_region,
+)
 from game_agent_harness.observer_model import LocalObserverModel, ModelStartupError
 from game_agent_harness.window_locator import WindowInfo, list_visible_windows
 
@@ -89,7 +95,7 @@ def test_single_frame_desktop_interaction():
 
     selected = WindowInfo(42, 'Game Window', (120, 80, 760, 440))
     window = ObservationWindow(root, Observer(capture=capture, worker_factory=Worker),
-                              window_provider=lambda: [selected])
+                              window_provider=lambda: [selected], focus_provider=lambda: selected.hwnd)
 
     def finish():
         deadline = time.monotonic() + 5
@@ -102,10 +108,12 @@ def test_single_frame_desktop_interaction():
         assert window.analyze_button.instate(['disabled'])
         window.window_selector.current(0)
         window.select_window()
+        window.fields[4].delete(0, 'end')
+        window.fields[4].insert(0, '0')
         window.capture_button.invoke()
         finish()
         assert window.photo is not None
-        assert calls == [('capture', selected.region, 3)]
+        assert calls == [('capture', selected.region, 0)]
         window.analyze_button.invoke()
         finish()
         assert calls[-1] == ('model', ('gameplay', 'overlay', 'uncertain'))

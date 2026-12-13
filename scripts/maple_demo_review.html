@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>冒险岛 N · 示教复盘</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101a29;color:#edf4ff;font:15px/1.55 "Microsoft YaHei",sans-serif}
+main{max-width:1500px;padding:20px 3vw;margin:auto}
+header,nav,section,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1,h2,p,figure{margin:0}h1{font-size:23px}h2{font-size:19px}header{justify-content:space-between;margin-bottom:18px}
+small,footer,figcaption,p{color:#a5b9cf;font-size:14px}b{color:#71e1c8;font-weight:600}
+select,button{border:1px solid #40536c;border-radius:6px;background:#203049;color:#edf4ff;padding:7px 12px;font:inherit;cursor:pointer}
+button:hover{border-color:#71e1c8}button:disabled{opacity:.4}nav{margin-bottom:16px}
+section{background:#19283d;padding:12px 16px;border-radius:8px;justify-content:space-between}
+.line{gap:18px}.pictures{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:10px 0}
+img{display:block;width:100%;aspect-ratio:4/3;border-radius:6px;background:#080f1c}
+figcaption{padding-bottom:6px}footer{padding:14px 0}input{width:100%;accent-color:#71e1c8;margin:10px 0}
+a{color:#79e4cb;text-decoration:none}#position{font-variant-numeric:tabular-nums}
+@media(max-width:780px){.pictures{grid-template-columns:1fr}main{padding:12px}}
+</style>
+<main>
+<header><h1>冒险岛 N <b>·</b> 示教复盘</h1><p id="overview"></p><a href="review_candidates.csv">下载待审表 ↓</a></header>
+<nav>
+<select id="status" aria-label="样本筛选"></select>
+<select id="skill" aria-label="动作筛选"></select>
+<select id="next" aria-label="接续动作"><option value="">全部衔接</option><option value="primary_skill">跳跃后接主攻</option><option value="wings">跳跃后接高跳</option></select>
+<select id="delay" aria-label="观察窗口"><option value="late">较晚画面</option><option value="after">较早画面</option></select>
+</nav>
+<section><div><h2 id="title"></h2><p id="details"></p></div>
+<div class="line"><button id="back">← 上一条</button><span id="position"></span><button id="forward">下一条 →</button></div></section>
+<input id="cursor" type="range" min="0" value="0" aria-label="片段序号">
+<div class="pictures">
+<figure><figcaption id="start"></figcaption><img id="before" alt="缺少操作前画面"></figure>
+<figure><figcaption id="end"></figcaption><img id="outcome" alt="当前片段结尾没有对应参考帧"></figure>
+</div>
+<section id="metrics"></section>
+<footer><div id="source"></div>
+<p>方向键翻页。位移按小地图像素记录，向右、向下为正。后续画面只用于复盘。技能是否命中需结合目标反应核对，经验变化也可能来自召唤物。</p>
+<a href="skill_library.json">技能库草稿</a>　<a href="evidence.csv">全部片段证据</a></footer>
+</main>
+<script>
+const data=/*DATA*/;
+const get=id=>document.getElementById(id);
+const names={selected:'待审候选',similar:'相似画面',same_frame:'重复帧',low_mp:'低蓝',uncertain_hud:'读数不清',unfinished:'未见松键',ambiguous:'动作不明',no_frame:'缺图',reviewed_or_flagged:'已有审核记录'};
+const menu=(id,label,entries)=>{
+  get(id).add(new Option(label,''));
+  for(const [val,txt] of entries) get(id).add(new Option(txt,val));
+};
+menu('status','所有片段',Object.entries(data.summary.selection).map(([k,n])=>[k,(names[k]||k)+' · '+n]));
+menu('skill','全部动作',new Map(data.rows.map(r=>[r.skill,r.label])));
+get('overview').textContent=data.summary.actions+' 次按键　/　'+data.rows.length+' 个片段　/　'+(data.summary.selection.selected||0)+' 个待审候选';
+const signed=v=>v==null?'未知':(v>0?'+':'')+v;
+let items=[],idx=0;
+function render(){
+  const r=items[idx];
+  get('back').disabled=idx<=0;get('forward').disabled=idx>=items.length-1;
+  get('position').textContent=items.length?(idx+1)+' / '+items.length:'0 / 0';
+  get('cursor').max=Math.max(0,items.length-1);get('cursor').value=idx;get('cursor').disabled=!r;
+  get('metrics').replaceChildren();
+  for(const id of ['source','start','end','details']) get(id).textContent='';
+  if(!r){
+    get('title').textContent='无匹配片段，请切换筛选条件';
+    for(const id of ['before','outcome']) get(id).removeAttribute('src');
+    return;
+  }
+  const key=get('delay').value, late=key==='late', ev=late?r.effect:r.early;
+  get('title').textContent=r.label+(r.repeats>1?' × '+r.repeats:'')+(r.follow?(r.follow==='wings'?' → 高跳':' → 主攻'):'');
+  get('details').textContent=(names[r.filter]||r.filter)+'　·　段内动作 '+r.first+(r.last!==r.first?' – '+r.last:'')+'　·　按住 '+(r.held.join(' + ')||'无');
+  get('source').textContent=r.id+(r.duplicate?'　与 '+r.duplicate+' 相似':'')+'　｜　较晚观察窗口内新增动作　'+(r.late?(r.extra.join(' → ')||'无'):'未知');
+  get('start').textContent='操作前　·　小地图 '+(r.xy?r.xy.join(', '):'未知');
+  get('end').textContent=r[key]?'操作后　·　距首按 '+r[key+'_ms']+' 毫秒':'操作后　·　缺少画面';
+  for(const [id,ref] of [['before',r.before],['outcome',r[key]]]){
+    if(ref)get(id).src=data.root+ref;else get(id).removeAttribute('src');
+  }
+  for(const [name,value] of [['水平位移',ev.dx],['纵向位移',ev.dy],['蓝条变化',ev.mp_delta],['经验条变化',ev.exp_delta]]){
+    const e=document.createElement('span'),v=document.createElement('b');
+    v.textContent=signed(value)+(value===null?'':' px');e.append(name+'　',v);get('metrics').append(e);
+  }
+}
+function filter(){
+  items=data.rows.filter(r=>[['status','filter'],['skill','skill'],['next','follow']].every(([id,k])=>!get(id).value||get(id).value===r[k]));
+  idx=0;render();
+}
+function step(n){idx=Math.max(0,Math.min(idx+n,items.length-1));render()}
+for(const id of ['status','skill','next'])get(id).onchange=filter;
+get('delay').onchange=render;
+get('cursor').oninput=e=>{idx=Number(e.target.value);render()};
+get('forward').onclick=()=>step(1);get('back').onclick=()=>step(-1);
+document.onkeydown=e=>{if(!['SELECT','INPUT'].includes(e.target.tagName)&&['ArrowLeft','ArrowRight'].includes(e.key))step(e.key==='ArrowLeft'?-1:1)};
+filter();
+</script></html>

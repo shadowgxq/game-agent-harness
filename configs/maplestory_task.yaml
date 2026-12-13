@@ -1,0 +1,18 @@
+# Explicit foreground task entry. Read-only until --live-input is supplied.
+profile: maplestory_n_task
+mode: observe
+live_input: false
+environment:
+  game_id: maplestory_n
+  kind: maplestory_n_window
+  authorization_reference: null
+  gameplay_state_source: screen_pixels
+capture:
+  source: os_screen
+  backend: dxcam_desktop_duplication
+input:
+  backend: fake
+risk_guard:
+  allowed_live_environment_kinds: [maplestory_n_window]
+worker:
+  deadline_ms: 2400

@@ -7,6 +7,7 @@ Commands:
   eval              Run offline evaluation and generate Markdown report
   train             Check training environment or build reproducible P2 manifest
   sim               Run INPUT_VARIATION locked vs bounded FakeInput simulation
+  input-check       Verify keyboard and mouse delivery in a dedicated Windows test window
   live-observe      Run live desktop vision planning with FakeInput only
   run               Run controlled offline/replay Runtime loop (FakeInput default)
 """
@@ -14,19 +15,35 @@ Commands:
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
+import base64
 import json
-from pathlib import Path
 import platform
 import sys
+import threading
 import time
+from contextlib import closing, nullcontext
+from dataclasses import replace
+from io import BytesIO
+from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from game_agent_harness.capture import CaptureError, OfflineFrameEntry, OfflineFrameSource, WindowsDesktopCaptureSource
+from game_agent_harness.capture import (
+    CapturedFrame,
+    CaptureError,
+    OfflineFrameEntry,
+    OfflineFrameSource,
+    WindowsDesktopCaptureSource,
+)
 from game_agent_harness.clock import FakeClock, SystemClock
 from game_agent_harness.config import load_dataset_config, load_runtime_config
 from game_agent_harness.context_builder import ContextBuilder
-from game_agent_harness.contracts import CandidateOption, CandidateSnapshot, GuardState, Observation, Plan
+from game_agent_harness.contracts import (
+    CandidateOption,
+    CandidateSnapshot,
+    GuardState,
+    Observation,
+    Plan,
+)
 from game_agent_harness.dataset import (
     deduplicate_samples,
     freeze_dataset_bundle,
@@ -49,9 +66,6 @@ from game_agent_harness.ingest import (
     ingest_image_folder,
 )
 from game_agent_harness.input_service import FakeInputService
-from game_agent_harness.window_locator import (
-    enable_per_monitor_dpi_awareness, foreground_window, list_visible_windows,
-)
 from game_agent_harness.input_variation import (
     ActionEnvelope,
     KeyPulseSpec,
@@ -63,9 +77,10 @@ from game_agent_harness.input_variation import (
     generate_key_pulse_schedule,
     generate_mouse_trajectory,
 )
-from game_agent_harness.logging_store import JsonlEventLogger
 from game_agent_harness.knowledge import load_game_knowledge
-from game_agent_harness.manager import build_manager_client
+from game_agent_harness.logging_store import JsonlEventLogger
+from game_agent_harness.manager import ManagerError
+from game_agent_harness.observer_model import LocalObserverModel
 from game_agent_harness.perception import (
     OpenCVTemplateLocator,
     ScenePerception,
@@ -73,14 +88,28 @@ from game_agent_harness.perception import (
     load_scene_spec_yaml,
 )
 from game_agent_harness.risk_guard import RiskGuard
-from game_agent_harness.runtime import AgentRuntime, RuleWorker, WorkerClient
+from game_agent_harness.runtime import (
+    AgentRuntime,
+    FixtureManager,
+    RuleWorker,
+    WorkerClient,
+)
 from game_agent_harness.training import (
     build_training_run_manifest,
     check_training_environment,
     load_frozen_split_sft_records,
     run_lora_training,
 )
-from game_agent_harness.worker import LlamaCppWorkerClient, WorkerDeadlineError, WorkerError
+from game_agent_harness.window_capture import WindowCapture
+from game_agent_harness.window_locator import (
+    enable_per_monitor_dpi_awareness,
+    list_visible_windows,
+)
+from game_agent_harness.worker import (
+    LlamaCppWorkerClient,
+    WorkerDeadlineError,
+    WorkerError,
+)
 
 
 def _load_context_builder(
@@ -88,11 +117,14 @@ def _load_context_builder(
 ) -> Optional[ContextBuilder]:
     profile = getattr(args, "game_profile", None)
     expected_hash = getattr(args, "knowledge_sha256", None)
+    preset = getattr(args, "key_preset", None)
     if not profile:
+        if preset is not None:
+            raise ValueError("--key-preset requires --game-profile")
         if expected_hash:
             raise ValueError("--knowledge-sha256 requires --game-profile")
         return None
-    knowledge = load_game_knowledge(profile, expected_game_id=expected_game_id)
+    knowledge = load_game_knowledge(profile, expected_game_id=expected_game_id, key_preset=preset)
     if expected_hash and expected_hash != knowledge.content_sha256:
         raise ValueError("Game knowledge SHA256 mismatch; use the same package for the comparison")
     return ContextBuilder(knowledge)
@@ -123,6 +155,39 @@ def _cmd_knowledge_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_key_scan(args: argparse.Namespace) -> int:
+    from game_agent_harness.key_scan import calibrate, compare, format_changes
+
+    if args.knowledge_cmd == "calibrate-keys":
+        result = calibrate(args.image, args.key_preset, args.reference)
+    else:
+        image = args.image
+        if args.pick_image:
+            from tkinter import TclError, filedialog
+            try:
+                selected = filedialog.askopenfilename(
+                    title="选择快捷键设置截图", filetypes=[("键位截图", "*.png *.jpg *.jpeg")])
+            except TclError as exc:
+                raise ValueError("无法打开文件选择器，请使用 --image 指定本地截图") from exc
+            if not selected:
+                return 0
+            image = Path(selected)
+        result = compare(image, args.key_preset, args.reference)
+        if args.summary:
+            print(format_changes(result))
+            return 0
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_key_feedback(args: argparse.Namespace) -> int:
+    from game_agent_harness.key_feedback import feedback_hint, read_report
+
+    result = feedback_hint([read_report(path) for path in args.report])
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     rt_cfg = load_runtime_config(
         args.config,
@@ -145,7 +210,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "gameplay_state_source": rt_cfg.environment["gameplay_state_source"],
             "capture_backend": rt_cfg.capture["backend"],
             "input_backend": rt_cfg.input["backend"],
-            "manager_provider": rt_cfg.manager["provider"],
+            "managers": rt_cfg.manager,
             "risk_guard_required": rt_cfg.risk_guard["required"],
         },
         "dataset_config": (
@@ -199,6 +264,17 @@ def _cmd_capture_check(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
+def _preview_png(frame: CapturedFrame) -> str:
+    """Bound the preview sent over the local control pipe. Never add it to event logs."""
+    from PIL import Image
+
+    with Image.open(BytesIO(frame.raw_bytes)) as image:
+        image.thumbnail((585, 400))
+        out = BytesIO()
+        image.save(out, format="PNG")
+        return base64.b64encode(out.getvalue()).decode("ascii")
+
+
 def _cmd_live_observe(args: argparse.Namespace) -> int:
     """Run the live desktop-to-model pipeline with FakeInput only."""
     base_cfg = load_runtime_config(
@@ -210,20 +286,13 @@ def _cmd_live_observe(args: argparse.Namespace) -> int:
             "max_observation_age_ms": max(base_cfg.runtime["max_observation_age_ms"], worker_budget_ms),
             "input_lease_ms": max(base_cfg.runtime["input_lease_ms"], worker_budget_ms + 100),
         },
-        "manager": {},
     }
-    if args.manager_provider:
-        cli_overrides["manager"]["provider"] = args.manager_provider
-    if args.manager_model:
-        cli_overrides["manager"]["model"] = args.manager_model
     cfg = load_runtime_config(
         args.config, hardware_overlay_path=args.hardware_overlay, game_overlay_path=args.game_overlay,
         cli_overrides=cli_overrides,
     )
     if cfg.live_input or cfg.input["backend"] != "fake":
         raise ValueError("live-observe permits only FakeInput. Real input is never sent by this command")
-    if cfg.manager["provider"] != "fixture" and not args.allow_cloud_manager:
-        raise ValueError("Cloud Manager is disabled unless explicitly allowed")
     context_builder = _load_context_builder(args, expected_game_id=cfg.environment["game_id"])
     if args.ticks < 1 or args.interval_ms < 40 or args.duration_s <= 0 or args.capture_hz < 1:
         raise ValueError("ticks/duration/capture rate must be positive and interval must be >= 40ms")
@@ -231,117 +300,195 @@ def _cmd_live_observe(args: argparse.Namespace) -> int:
     windows = list_visible_windows()
     if args.window_title:
         windows = [window for window in windows if args.window_title.casefold() in window.title.casefold()]
+    if args.window_hwnd is not None:
+        windows = [window for window in windows if window.hwnd == args.window_hwnd]
+    if args.window_pid is not None:
+        windows = [w for w in windows if w.pid == args.window_pid]
+    if args.exact_title is not None:
+        windows = [w for w in windows if w.title == args.exact_title]
     if not windows:
         raise ValueError("No visible titled window matched. Refresh titles or specify --window-title")
     target = windows[0]
+    if not args.select_window and len(windows) != 1:
+        raise ValueError("Multiple matching windows. Use --select-window and specify --window-hwnd.")
     if args.select_window:
         print(json.dumps([{"title": w.title, "size": [w.width, w.height], "hwnd": w.hwnd} for w in windows], ensure_ascii=False, indent=2))
         return 0
-    scene = load_scene_spec_yaml(args.scene_config) if args.scene_config else None
-    if scene is not None:
-        scene = replace(scene, client_size=(target.width, target.height))
-
+    if not 0 < args.focus_timeout <= 120:
+        raise ValueError("focus timeout must be in (0, 120]")
+    if args.preview_only and not (args.preview_frames and args.progress):
+        raise ValueError("--preview-only requires --preview-frames and --progress")
+    template = load_scene_spec_yaml(args.scene_config) if args.scene_config else None
+    scene = None
     clock = SystemClock()
-    fake_input = FakeInputService(clock, lease_duration_ms=cfg.runtime["input_lease_ms"])
-    guard = RiskGuard(clock, fake_input, max_observation_age_ms=cfg.runtime["max_observation_age_ms"])
-    manager = build_manager_client(cfg, clock, context_builder=context_builder)
-    worker = LlamaCppWorkerClient(
-        url=args.worker_url or cfg.worker["url"], model=args.worker_model or cfg.worker["model"],
-        enable_thinking=cfg.worker["enable_thinking"], max_tokens=cfg.worker["max_tokens"],
-        deadline_ms=cfg.worker["deadline_ms"],
-        context_builder=context_builder,
-    )
-    runtime = AgentRuntime(cfg, clock, guard, fake_input, manager=manager, worker=worker,
-                           session_id=args.session_id)
-    locator = OpenCVTemplateLocator()
-    perception = ScenePerception(scene, locator=locator) if scene else None
-    risk_detector = TemplateRiskDetector(scene.risk_templates, locator=locator) if scene else TemplateRiskDetector()
+    source = WindowCapture(target, clock, args.capture_hz)
+    manager = FixtureManager()
+    model_owner = worker = runtime = guard = fake_input = None
     logger = JsonlEventLogger(Path(args.log_file), clock) if args.log_file else None
-    region = target.region
-    frame_count = 0
-    last_observation = None
-    options = scene.default_skills if scene and scene.default_skills else (
-        CandidateOption("wait", "wait_and_observe", {}, "等待或仅观察"),
-        CandidateOption("ask", "request_review", {}, "当前没有已标定的游戏技能候选"),
-    )
-    try:
-        with WindowsDesktopCaptureSource(clock, region=region, target_fps=args.capture_hz) as source:
-            deadline = time.monotonic() + args.duration_s
-            while frame_count < args.ticks and time.monotonic() < deadline:
-                focused = foreground_window() == target.hwnd
-                frame = source.next_frame()
-                if frame is None or frame.is_duplicate_frame:
-                    if guard.state == GuardState.RUNNING and last_observation is not None:
-                        if clock.now_mono_ms() - last_observation.captured_mono_ms > cfg.runtime["max_observation_age_ms"]:
-                            guard.trigger_stop("stale_observation", observation=last_observation,
-                                               force_stop_session=True)
-                            break
-                    if not focused and guard.state == GuardState.RUNNING and last_observation is not None:
-                        guard.trigger_stop("focus_lost", observation=last_observation, force_stop_session=True)
-                        break
-                    time.sleep(min(args.interval_ms / 1000, 0.05))
-                    continue
-                if frame_count == 0 and not focused:
-                    time.sleep(0.05)
-                    continue
-                frame_count += 1
-                if perception is not None:
-                    observation = perception.estimate_observation(frame, session_id=args.session_id)
-                    options = perception.build_candidates(observation) or (
-                        CandidateOption("wait", "wait_and_observe", {}, "没有可信的标定路线"),
-                        CandidateOption("ask", "request_review", {}, "请求人工检查当前画面"),
-                    )
-                    alerts = risk_detector.detect(frame)
-                else:
-                    observation = Observation(
-                        frame.frame_id, args.session_id, frame.captured_mono_ms, frame.frame_ref,
-                        scene_id=None, unknown_fields=("scene", "player_pos", "velocity", "objective"),
-                    )
-                    alerts = ()
-                last_observation = observation
-                if frame_count == 1:
-                    if alerts:
-                        guard.trigger_stop("verification_or_unknown_modal", observation=observation,
-                                           detail=alerts[0].detail, force_stop_session=True)
-                        break
-                    guard.arm(observation, environment_kind="sandbox", live_input=False,
-                              window_focused=focused)
-                    plan = runtime.request_plan(observation, goal_hint=args.goal)
-                    runtime.accept_plan(plan)
-                    if not focused:
-                        guard.trigger_stop("focus_lost", observation=observation, force_stop_session=True)
-                        break
-                    continue
-                runtime.step(observation, candidate_options=options, window_focused=focused,
-                             visible_alerts=alerts, skill_duration_ms=min(80, cfg.runtime["rolling_window_ms"]),
-                             image_bytes=frame.raw_bytes)
-                if logger:
-                    logger.log("live_observe_tick", {
-                        "tick": frame_count, "window_title": target.title,
-                        "window_focused": focused, "frame_id": frame.frame_id,
-                        "guard_state": guard.state.value,
-                        "worker_choice": worker.audit_log[-1].get("choice") if worker.audit_log else None,
-                    })
-                if guard.state not in (GuardState.RUNNING, GuardState.ARMED):
+    frame_count = generation = 0
+    last_observation = last_state = None
+    stop_reason = "session_complete"
+
+    def progress(state, **extra):
+        if args.progress:
+            print(json.dumps({"type": "window", "state": state, **extra}, ensure_ascii=False), flush=True)
+
+    stop_requested = threading.Event()
+    if args.control_stdin:
+        def read_control() -> None:
+            for line in sys.stdin:
+                if line.strip().casefold() == "stop":
                     break
-                time.sleep(args.interval_ms / 1000)
+            stop_requested.set()
+
+        threading.Thread(target=read_control, name="live-observe-control", daemon=True).start()
+    try:
+        if not args.preview_only:
+            worker_url = args.worker_url
+            if not worker_url:
+                progress("loading_model")
+                model_owner = LocalObserverModel()
+                model_owner.cancelled = stop_requested
+                worker_url = model_owner.ensure_url()
+            worker = LlamaCppWorkerClient(
+                url=worker_url, model=args.worker_model or cfg.worker["model"],
+                enable_thinking=cfg.worker["enable_thinking"], max_tokens=cfg.worker["max_tokens"],
+                deadline_ms=cfg.worker["deadline_ms"], context_builder=context_builder,
+            )
+        source.waiting_since = time.monotonic()
+        deadline = source.waiting_since + args.duration_s
+        while frame_count < args.ticks and time.monotonic() < deadline:
+            if stop_requested.is_set():
+                stop_reason = "stop"
+                break
+            frame = source.poll()
+            if last_state != (source.state, source.target):
+                last_state = source.state, source.target
+                progress(source.state, hwnd=source.target.hwnd, region=source.target.region,
+                         error=source.error if source.state == "capture_error" else "")
+            if runtime and (source.source is None or generation != source.generation):
+                runtime.stop_session(kind="window_changed", observation=last_observation)
+                fake_input.close()
+                runtime = fake_input = last_observation = None
+            if frame is None:
+                age = time.monotonic() - source.waiting_since
+                if source.state == "connected" and age * 1000 > cfg.runtime["max_observation_age_ms"]:
+                    if args.preview_only:
+                        source.restart()
+                    else:
+                        stop_reason = "stale_observation"
+                        break
+                if age >= args.focus_timeout:
+                    stop_reason = source.state + "_timeout"
+                    break
+                stop_requested.wait(0.04 if source.source else 0.15)
+                continue
+            target = source.target
+            frame_count += 1
+            if args.preview_only:
+                print(json.dumps({"type": "preview", "tick": frame_count, "window_title": target.title,
+                                  "preview_png_base64": _preview_png(frame)}, ensure_ascii=False), flush=True)
+                stop_requested.wait(args.interval_ms / 1000)
+                continue
+            focused = True  # WindowCapture checks focus before and after obtaining the frame.
+            if runtime is None:
+                generation = source.generation
+                scene = replace(template, client_size=(target.width, target.height)) if template else None
+                locator = OpenCVTemplateLocator()
+                perception = ScenePerception(scene, locator=locator) if scene else None
+                risk_detector = TemplateRiskDetector(scene.risk_templates, locator=locator) if scene else TemplateRiskDetector()
+                options = (
+                    CandidateOption("wait", "wait_and_observe", {}, "观察下一帧"),
+                    CandidateOption("request_review", "request_review", {}, "当前没有已标定的游戏技能候选"),
+                )
+                fake_input = FakeInputService(clock, lease_duration_ms=cfg.runtime["input_lease_ms"])
+                guard = RiskGuard(clock, fake_input, max_observation_age_ms=cfg.runtime["max_observation_age_ms"])
+                runtime = AgentRuntime(cfg, clock, guard, fake_input, manager=manager, worker=worker,
+                                       session_id=args.session_id)
+            if perception is not None:
+                observation = perception.estimate_observation(frame, session_id=args.session_id)
+                options = perception.build_candidates(observation) or (
+                    CandidateOption("wait", "wait_and_observe", {}, "没有可信的标定路线"),
+                    CandidateOption("request_review", "request_review", {}, "报告当前画面中的阻碍"),
+                )
+                alerts = risk_detector.detect(frame)
+            else:
+                observation = Observation(
+                    frame.frame_id, args.session_id, frame.captured_mono_ms, frame.frame_ref,
+                    scene_id=None, unknown_fields=("scene", "player_pos", "velocity", "objective"),
+                )
+                alerts = ()
+            last_observation = observation
+            if guard.state == GuardState.OBSERVE:
+                if alerts:
+                    stop_reason = "verification_or_unknown_modal"
+                    guard.trigger_stop("verification_or_unknown_modal", observation=observation,
+                                       detail=alerts[0].detail, force_stop_session=True)
+                    break
+                guard.arm(observation, environment_kind="sandbox", live_input=False,
+                          window_focused=focused)
+                plan = runtime.request_plan(observation, goal_hint=args.goal, image_bytes=frame.raw_bytes)
+                if not runtime.accept_plan(plan):
+                    raise ManagerError("Manager plan was rejected: " + runtime.rejections[-1].reason)
+                if args.progress:
+                    print(json.dumps({"type": "armed", "window_title": target.title,
+                                      "manager_provider": "fixture",
+                                      "manager_model": plan.model, "plan_goal": plan.goal}, ensure_ascii=False), flush=True)
+                continue
+            runtime.step(observation, candidate_options=options, window_focused=focused,
+                         visible_alerts=alerts, skill_duration_ms=min(80, cfg.runtime["rolling_window_ms"]),
+                         image_bytes=frame.raw_bytes)
+            if logger:
+                logger.log("live_observe_tick", {
+                    "tick": frame_count, "window_title": target.title,
+                    "window_focused": focused, "frame_id": frame.frame_id,
+                    "guard_state": guard.state.value,
+                    "worker_choice": worker.audit_log[-1].get("choice") if worker.audit_log else None,
+                })
+            if args.progress:
+                latest_worker = worker.audit_log[-1] if worker.audit_log else {}
+                print(json.dumps({
+                    "type": "tick", "tick": frame_count, "window_title": target.title,
+                    "frame_id": frame.frame_id, "window_focused": focused,
+                    "guard_state": guard.state.value,
+                    "worker_choice": latest_worker.get("choice"),
+                    "worker_status": latest_worker.get("status"),
+                    **({"preview_png_base64": _preview_png(frame)}
+                       if args.preview_frames and focused and not alerts and frame.raw_bytes else {}),
+                }, ensure_ascii=False), flush=True)
+            if guard.state not in (GuardState.RUNNING, GuardState.ARMED):
+                stop_reason = guard.events[-1].kind if guard.events else "guard_stopped"
+                break
+            stop_requested.wait(args.interval_ms / 1000)
+        if stop_reason == "session_complete" and (not frame_count or source.state != "connected"):
+            stop_reason = source.state + "_timeout"
     finally:
         try:
-            final_event = runtime.stop_session(observation=last_observation)
+            source.close()
         finally:
-            fake_input.close()
+            try:
+                if runtime:
+                    runtime.stop_session(kind=stop_reason, observation=last_observation)
+            finally:
+                if fake_input:
+                    fake_input.close()
+                if model_owner is not None:
+                    model_owner.close()
+    success = bool(frame_count) and stop_reason in ("session_complete", "stop")
     print(json.dumps({
-        "status": "ok", "window_title": target.title, "client_size": [target.width, target.height],
-        "mode": "live_observe", "input_backend": "fake", "os_input_sent": False,
-        "manager_provider": cfg.manager["provider"], "manager_model": getattr(manager, "model", None),
-        "worker_model": args.worker_model or cfg.worker["model"], "frames_processed": frame_count,
-        "guard_state": guard.state.value, "stop_event": final_event.kind,
-        "worker_audit": list(worker.audit_log), "rejections": [r.reason for r in runtime.rejections],
-        "skill_results": len(runtime.results), "scene_id": scene.scene_id if scene else None,
+        "status": "ok" if success else "stopped" if stop_reason == "stop" else "failed",
+        "window_title": target.title, "client_size": [target.width, target.height],
+        "mode": "preview" if args.preview_only else "live_observe", "input_backend": "fake", "os_input_sent": False,
+        "manager_provider": "fixture", "manager_model": getattr(manager, "model", None),
+        "worker_model": (args.worker_model or cfg.worker["model"]) if worker else None, "frames_processed": frame_count,
+        "guard_state": guard.state.value if guard else None, "stop_event": stop_reason,
+        "worker_audit": list(worker.audit_log) if worker else [],
+        "rejections": [r.reason for r in runtime.rejections] if runtime else [],
+        "skill_results": len(runtime.results) if runtime else 0, "scene_id": scene.scene_id if scene else None,
         "scene_calibration_loaded": scene is not None,
         "game_knowledge": context_builder.knowledge.summary() if context_builder else None,
-    }, ensure_ascii=False, indent=2))
-    return 0 if frame_count else 1
+    }, ensure_ascii=False, indent=None if args.progress else 2))
+    return 0 if success else 1
 
 
 def _cmd_dataset_ingest_images(args: argparse.Namespace) -> int:
@@ -497,6 +644,53 @@ def _cmd_eval_offline(args: argparse.Namespace) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(md, encoding="utf-8")
     print(md)
+    return 0
+
+
+def _cmd_eval_image(args: argparse.Namespace) -> int:
+    """One unlabelled offline frame, without a desktop, input service or cloud Manager."""
+    from PIL import Image
+
+    builder = _load_context_builder(args)
+    scene = load_scene_spec_yaml(args.scene_config)
+    with Path(args.image).open("rb") as stream:
+        raw = stream.read(16 * 1024 * 1024 + 1)
+    if len(raw) > 16 * 1024 * 1024:
+        raise ValueError("Worker image exceeds 16 MiB")
+    with Image.open(BytesIO(raw), formats=("PNG", "JPEG")) as image:
+        if image.size != scene.client_size:
+            if scene.player_template_path or scene.platforms or scene.edges or scene.risk_templates:
+                raise ValueError("Image size does not match the scene calibration client_size")
+            scene = replace(scene, client_size=image.size)
+        image.load()
+
+    # Zero is the origin of this isolated sample, never a timestamp for live use.
+    frame = CapturedFrame("still", "offline://still", 0, *scene.client_size, "offline_image", raw_bytes=raw)
+    locator = OpenCVTemplateLocator()
+    if TemplateRiskDetector(scene.risk_templates, locator=locator).detect(frame):
+        raise ValueError("Registered risk template matched; review the image manually")
+    perception = ScenePerception(scene, locator=locator)
+    obs = perception.estimate_observation(frame, session_id="offline_image")
+    plan = Plan("image_goal", obs.session_id, 1, 1, args.goal, 0, args.deadline_ms)
+    snapshot = CandidateSnapshot("image_choices", obs.session_id, 1, obs.observation_id, 0,
+                                 perception.build_candidates(obs))
+
+    with closing(LocalObserverModel()) if args.worker_url is None else nullcontext() as owner:
+        worker = LlamaCppWorkerClient(
+            url=owner.ensure_url() if owner is not None else args.worker_url,
+            deadline_ms=args.deadline_ms, context_builder=builder,
+        )
+        started = time.perf_counter()
+        choice = worker.select_choice(observation=obs, plan=plan, snapshot=snapshot,
+                                      now_mono_ms=0, image_bytes=raw)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+    print(json.dumps({
+        "mode": "offline_image", "live_input": False, "scene_id": obs.scene_id,
+        "unknown_fields": obs.unknown_fields, "candidates": snapshot.option_ids(),
+        "choice": choice.choice, "source": choice.source, "latency_ms": round(elapsed_ms, 2),
+        "game_knowledge": worker.audit_log[-1].get("game_knowledge"),
+        "calibration_status": builder.knowledge.summary()["calibration_status"] if builder else None,
+    }, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -772,8 +966,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     if cfg.live_input or cfg.input["backend"] != "fake":
         raise ValueError("run only supports FakeInput; live input is not available through this command")
-    if cfg.manager["provider"] != "fixture" and not args.allow_cloud_manager:
-        raise ValueError("Cloud Manager is disabled unless explicitly allowed")
     context_builder = _load_context_builder(args, expected_game_id=cfg.environment["game_id"])
     if args.ticks < 1:
         raise ValueError("--ticks must be positive")
@@ -792,7 +984,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         frame_source = _load_replay_source(index_path, frame_root, origin_mono_ms=clock.now_mono_ms(), limit=args.ticks + 1)
     fake_input = FakeInputService(clock, lease_duration_ms=cfg.runtime["input_lease_ms"])
     guard = RiskGuard(clock, fake_input, max_observation_age_ms=cfg.runtime["max_observation_age_ms"])
-    manager = build_manager_client(cfg, clock, context_builder=context_builder)
+    manager = FixtureManager()
 
     worker: WorkerClient
     if args.worker == "llama-cpp":
@@ -836,7 +1028,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if frame_source is not None:
         default_options = (
             CandidateOption("wait", "wait_and_observe", {}, "未提供标定，不执行路线"),
-            CandidateOption("ask", "request_review", {}, "请求复查当前场景"),
+            CandidateOption("request_review", "request_review", {}, "报告场景异常"),
         )
     processed = 0
     last_event = None
@@ -945,6 +1137,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _add_game_profile_options(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
     parser.add_argument("--game-profile", required=required, default=None,
                         help="Local game knowledge profile.yaml (opt-in; never enables input)")
+    parser.add_argument("--key-preset", help="Use this key layout YAML with --game-profile for this session")
     parser.add_argument("--knowledge-sha256", default=None,
                         help="Pin the knowledge hash recorded for a reproducible comparison")
 
@@ -974,6 +1167,23 @@ def build_parser() -> argparse.ArgumentParser:
                               help="Candidate action ID or skill; repeat for each relevant candidate")
     p_kn_preview.set_defaults(func=_cmd_knowledge_preview)
 
+    for command, help_text in (
+        ("calibrate-keys", "Learn key labels from a reviewed offline keyboard settings image"),
+        ("diff-keys", "Compare a new offline keyboard settings image to the current preset"),
+    ):
+        key_scan = knowledge_sub.add_parser(command, help=help_text)
+        source = key_scan.add_mutually_exclusive_group(required=True)
+        source.add_argument("--image", type=Path)
+        if command == "diff-keys":
+            source.add_argument("--pick-image", action="store_true", help="Choose a local screenshot")
+            key_scan.add_argument("--summary", action="store_true", help="Show a concise Chinese report")
+        key_scan.add_argument("--key-preset", type=Path, default=Path("data/keybindings/current.yaml"))
+        key_scan.add_argument("--reference", type=Path, default=Path("data/keybindings/reference.npz"))
+        key_scan.set_defaults(func=_cmd_key_scan)
+    feedback = knowledge_sub.add_parser("check-feedback", help="Review agent evidence offline")
+    feedback.add_argument("--report", type=Path, required=True, nargs="+", help="Reports, oldest first")
+    feedback.set_defaults(func=_cmd_key_feedback)
+
     p_capture = sub.add_parser("capture-check", help="Check a DXGI desktop crop in memory (no input or uploads)")
     p_capture.add_argument("--region", nargs=4, type=int, required=True, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
     p_capture.add_argument("--device-index", type=int, default=0)
@@ -981,18 +1191,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_capture.add_argument("--timeout", type=float, default=3.0)
     p_capture.set_defaults(func=_cmd_capture_check)
 
+    from game_agent_harness.desktop_input_check import run_check
+    check = sub.add_parser("input-check", help="Verify actual keyboard and mouse delivery in a dedicated test window")
+    check.add_argument("--live-input", action="store_true", help="Enable the one-shot desktop input test")
+    check.set_defaults(func=run_check)
+
+    from game_agent_harness.maple_task import add_task_arguments, run_task
+    task = sub.add_parser("maple-task", help="Foreground MapleStory N task (observe only by default)")
+    add_task_arguments(task)
+    task.set_defaults(func=run_task)
+
     p_live = sub.add_parser("live-observe", help="Live window capture -> Manager -> Qwen -> FakeInput (no OS input)")
     p_live.add_argument("--config", default="configs/ori2.yaml")
     p_live.add_argument("--hardware-overlay", default=None)
     p_live.add_argument("--game-overlay", default=None)
     p_live.add_argument("--scene-config", default=None, help="Optional per-game calibration and allowed skill candidates")
     p_live.add_argument("--window-title", default=None, help="Optional case-insensitive title filter")
+    p_live.add_argument("--window-hwnd", type=int, default=None, help="Use the exact selected window handle")
+    p_live.add_argument("--window-pid", type=int, help="Verify the window owner")
+    p_live.add_argument("--exact-title", help="Verify the selected title")
+    p_live.add_argument("--focus-timeout", type=float, default=30)
+    p_live.add_argument("--preview-only", action="store_true", help="Local thumbnails without inference")
     p_live.add_argument("--select-window", action="store_true", help="List matching windows and exit")
     p_live.add_argument("--worker-url", default=None)
     p_live.add_argument("--worker-model", default=None)
-    p_live.add_argument("--allow-cloud-manager", action="store_true")
-    p_live.add_argument("--manager-provider", choices=("fixture", "openai"), default=None)
-    p_live.add_argument("--manager-model", default=None)
     p_live.add_argument("--session-id", default="live_observe")
     p_live.add_argument("--goal", default="根据当前可见画面判断下一步")
     p_live.add_argument("--ticks", type=int, default=30)
@@ -1001,6 +1223,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--capture-hz", type=int, default=10)
     p_live.add_argument("--log-file", default=None)
     _add_game_profile_options(p_live)
+    p_live.add_argument("--progress", action="store_true", help="Emit JSONL run status to stdout")
+    p_live.add_argument("--preview-frames", action="store_true", help="Include thumbnails in --progress JSONL")
+    p_live.add_argument("--control-stdin", action="store_true", help="Accept a stop line on stdin")
     p_live.set_defaults(func=_cmd_live_observe)
 
     p_ds = sub.add_parser("dataset", help="skill_choice_v1 dataset tools")
@@ -1073,6 +1298,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev_off.add_argument("--output", default=None)
     p_ev_off.set_defaults(func=_cmd_eval_offline)
 
+    p_image = eval_sub.add_parser("image", help="Ask the local Worker about one offline PNG/JPEG; no input")
+    p_image.add_argument("--image", required=True)
+    p_image.add_argument("--scene-config", required=True, help="Scene YAML supplying candidate options")
+    p_image.add_argument("--goal", required=True, help="Objective without the expected answer")
+    p_image.add_argument("--worker-url", help="Reuse a loopback Worker instead of starting local Qwen")
+    p_image.add_argument("--deadline-ms", type=int, default=3000)
+    _add_game_profile_options(p_image)
+    p_image.set_defaults(func=_cmd_eval_image)
+
     p_ev_wk = eval_sub.add_parser("run-worker", help="Evaluate local llama.cpp Worker directly on a frozen split")
     p_ev_wk.add_argument("--curated-dir", required=True)
     p_ev_wk.add_argument("--image-root", help="Optional byte-identical external image mirror; defaults to bundle")
@@ -1134,7 +1368,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--worker-model", default=None)
     p_run.add_argument("--frame-index", help="Index of lawful offline frames with original capture timestamps or video PTS")
     p_run.add_argument("--frame-root", help="Root for indexed images; defaults to the directory containing the index")
-    p_run.add_argument("--allow-cloud-manager", action="store_true", help="Explicitly allow configured cloud Manager calls")
     p_run.add_argument("--session-id", default="cli_session")
     p_run.add_argument("--goal", default="到达目标平台")
     p_run.add_argument("--ticks", type=int, default=4)
@@ -1151,7 +1384,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ValueError, OSError, CaptureError, WorkerError) as exc:
+    except (ValueError, OSError, CaptureError, WorkerError, ManagerError) as exc:
         print(f"{args.command}: {exc}", file=sys.stderr)
         return 2
 

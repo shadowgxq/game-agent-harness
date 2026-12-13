@@ -1,0 +1,8 @@
+# Offline still-image choices. Key names come only from the selected preset.
+scene_id: maplestory_n_generic
+default_skills:
+  - {id: move_left, skill: move_short, args: {}, description: "短距离向左移动"}
+  - {id: move_right, skill: move_short, args: {}, description: "短距离向右移动"}
+  - {id: jump, skill: jump_short, args: {}, description: "跳跃"}
+  - {id: wait, skill: wait_and_observe, args: {}, description: "等待新画面"}
+  - {id: request_review, skill: request_review, args: {}, description: "报告当前画面中的阻碍"}

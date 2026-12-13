@@ -11,6 +11,7 @@ from datetime import date
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import re
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Union
 from urllib.parse import urlsplit
@@ -39,6 +40,8 @@ def _unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode) -> dict[st
 
 
 _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+_REQUIRED_BINDINGS = {"move_left", "move_right", "jump", "basic_attack", "primary_skill"}
 
 
 def _mapping(value: Any, fields: set[str], name: str) -> dict[str, Any]:
@@ -88,6 +91,48 @@ def _read_text(path: Path) -> str:
         raise KnowledgeError(f"Cannot read UTF-8 knowledge file: {path.name}") from exc
 
 
+def _read_key_preset(text: str, game_id: str) -> tuple[str, dict[str, Optional[str]]]:
+    name, bindings, _ = _parse_key_preset(text, game_id)
+    return name, bindings
+
+
+def _parse_key_preset(text: str, game_id: str):
+    try:
+        preset = yaml.load(text, Loader=_UniqueKeyLoader)
+    except yaml.YAMLError as exc:
+        raise KnowledgeError("Invalid key preset YAML") from exc
+    if isinstance(preset, dict):
+        preset.setdefault("shortcuts", {})
+        evidence = preset.pop("primary_skill_evidence", None)
+    _mapping(preset, {"game_id", "preset_id", "keybindings", "shortcuts"}, "key preset")
+    if preset["game_id"] != game_id:
+        raise KnowledgeError("Key preset game_id does not match the profile")
+    name = _text(preset["preset_id"], "preset_id", limit=40)
+    bindings = _mapping(preset["keybindings"], _REQUIRED_BINDINGS, "preset keybindings")
+    shortcuts = preset["shortcuts"]
+    if not isinstance(shortcuts, dict) or any(
+        action in bindings or not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", action) for action in shortcuts
+    ):
+        raise KnowledgeError("shortcuts must use distinct action names outside the core bindings")
+    result: dict[str, Optional[str]] = {}
+    for action, key in {**bindings, **shortcuts}.items():
+        if key is not None:
+            key = _text(key, f"keybindings.{action}", limit=40).strip().lower()
+            if not re.fullmatch(r"[a-z0-9]+", key):
+                raise KnowledgeError(f"keybindings.{action} requires a single key name")
+            if key in result.values():
+                raise KnowledgeError(f"Duplicate preset key: {key}")
+        result[action] = key
+    if evidence is not None:
+        _mapping(evidence, {"key", "display_name", "mp_cost", "range_note", "source"}, "primary_skill_evidence")
+        for field in ("key", "display_name", "range_note", "source"):
+            _text(evidence[field], f"primary_skill_evidence.{field}", limit=120)
+        _integer(evidence["mp_cost"], "primary_skill_evidence.mp_cost")
+        if result["primary_skill"] not in (None, evidence["key"]):
+            raise KnowledgeError("primary_skill_evidence conflicts with primary_skill")
+    return name, result, evidence
+
+
 def _document_path(root: Path, value: Any) -> tuple[str, Path]:
     _text(value, "document.path")
     relative = PurePosixPath(value)
@@ -127,6 +172,7 @@ class GameKnowledge:
     worker_rules: tuple[str, ...]
     budgets: Mapping[str, int]
     unresolved_fields: tuple[str, ...]
+    key_preset: Optional[str] = None
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -134,6 +180,7 @@ class GameKnowledge:
             "game_id": self.game_id,
             "version": self.version,
             "content_sha256": self.content_sha256,
+            "key_preset": self.key_preset,
             "document_count": len(self.documents),
             "skill_slots": len(self.skills),
             "calibration_status": "incomplete" if self.unresolved_fields else "configured",
@@ -143,7 +190,8 @@ class GameKnowledge:
         }
 
 
-def load_game_knowledge(path: Union[str, Path], *, expected_game_id: Optional[str] = None) -> GameKnowledge:
+def load_game_knowledge(path: Union[str, Path], *, expected_game_id: Optional[str] = None,
+                        key_preset: Optional[Union[str, Path]] = None) -> GameKnowledge:
     """Read a profile and its local documents once; never fetch URLs or read images.
 
     Null configuration is valid and reported as unresolved. A successfully loaded
@@ -173,7 +221,7 @@ def load_game_knowledge(path: Union[str, Path], *, expected_game_id: Optional[st
     if scene["monster_names"] is not None:
         scene["monster_names"] = _strings(scene["monster_names"], "scene.monster_names", minimum=1, maximum=5)
 
-    keybindings = _mapping(raw["keybindings"], {"move_left", "move_right", "jump", "basic_attack", "primary_skill"}, "keybindings")
+    keybindings = _mapping(raw["keybindings"], _REQUIRED_BINDINGS, "keybindings")
     for name, key in keybindings.items():
         _text(key, f"keybindings.{name}", nullable=True, limit=40)
 
@@ -233,6 +281,21 @@ def load_game_knowledge(path: Union[str, Path], *, expected_game_id: Optional[st
     document_ids: set[str] = set()
     document_paths: set[Path] = set()
     digest_files: list[tuple[str, str]] = [("profile.yaml", profile_text)]
+    preset_id = None
+    if key_preset is not None:
+        # Replace the complete layout. A different preset must never inherit old keys.
+        preset_text = _read_text(Path(key_preset))
+        preset_id, keybindings, evidence = _parse_key_preset(preset_text, raw["game_id"])
+        if evidence:
+            for index, slot in enumerate(skills):
+                if slot["id"] == slot["keybinding"] == "primary_skill" and slot["kind"] == "active":
+                    skills[index] = MappingProxyType(dict(
+                        slot, display_name=evidence["display_name"], mp_cost=evidence["mp_cost"],
+                        range_note=evidence["range_note"], unlocked=True, source=evidence["source"]))
+                    break
+            else:
+                raise KnowledgeError("Missing active primary_skill slot")
+        digest_files.append(("key_preset.yaml", preset_text))
     for item in raw["documents"]:
         document = _mapping(item, {"id", "path", "roles", "scene_id", "source_ids"}, "document")
         _text(document["id"], "document.id", limit=100)
@@ -270,5 +333,5 @@ def load_game_knowledge(path: Union[str, Path], *, expected_game_id: Optional[st
         character=MappingProxyType(dict(character)), scene=MappingProxyType(scene),
         keybindings=MappingProxyType(dict(keybindings)), skills=tuple(skills), documents=tuple(documents),
         sources=tuple(sources), worker_rules=rules, budgets=MappingProxyType(dict(budgets)),
-        unresolved_fields=tuple(unresolved),
+        unresolved_fields=tuple(unresolved), key_preset=preset_id,
     )

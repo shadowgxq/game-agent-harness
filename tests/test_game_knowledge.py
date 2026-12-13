@@ -59,7 +59,12 @@ def test_document_path_cannot_escape_package(package, document_path):
 def test_symlink_cannot_escape_package(package, tmp_path):
     outside = tmp_path.parent / f"{tmp_path.name}-outside.md"
     outside.write_text("external private text", encoding="utf-8")
-    (tmp_path / "link.md").symlink_to(outside)
+    try:
+        (tmp_path / "link.md").symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows account lacks permission to create symlinks")
+        raise
     change_profile(package, lambda raw: raw["documents"][0].update(path="link.md"))
     with pytest.raises(KnowledgeError, match="escapes"):
         load_game_knowledge(package)

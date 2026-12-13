@@ -23,6 +23,9 @@ dev = [
     "pytest>=7.0",
 ]
 
+[tool.setuptools]
+py-modules = ["simulate_keyboard", "simulate_mouse"]
+
 [tool.setuptools.packages.find]
 include = ["game_agent_harness", "game_agent_harness.*"]
 

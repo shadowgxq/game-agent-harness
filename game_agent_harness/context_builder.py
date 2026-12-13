@@ -29,11 +29,13 @@ class KnowledgeContext:
     char_budget: int
     included_documents: tuple[str, ...]
     omitted_documents: tuple[str, ...]
+    key_preset: Optional[str] = None
 
     def metadata(self) -> dict[str, Any]:
         return {
             "game_id": self.game_id,
             "version": self.version,
+            "key_preset": self.key_preset,
             "content_sha256": self.content_sha256,
             "context_sha256": hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
             "role": self.role,
@@ -51,6 +53,19 @@ class ContextBuilder:
 
     def __init__(self, knowledge: GameKnowledge) -> None:
         self.knowledge = knowledge
+
+    def check_candidate_key(self, candidate_id: str, skill: str, key: Any) -> None:
+        """Refuse conflicting references without rewriting the candidate snapshot."""
+        if self.knowledge.key_preset is None:
+            return
+        bindings = self.knowledge.keybindings
+        action = "jump" if skill == "jump_short" else skill
+        if action not in bindings:
+            action = candidate_id
+        expected = bindings.get(action)
+        if expected is not None and (not isinstance(key, str) or key.lower() != expected):
+            raise KnowledgeError(f"Candidate {candidate_id!r} conflicts with key preset for {action!r}; "
+                                 "check the scene and preset together")
 
     def build(self, role: str, *, scene_id: Optional[str] = None,
               candidate_skills: Sequence[str] = ()) -> KnowledgeContext:
@@ -79,6 +94,8 @@ class ContextBuilder:
             "configured_skills": [dict(skill) for skill in selected],
             "scene_context": dict(knowledge.scene) if scene_matches else {"status": "unknown_or_outside_configured_scene"},
         }
+        if knowledge.key_preset is not None:
+            configuration["key_preset"] = knowledge.key_preset
         if role == "manager":
             configuration["unresolved_fields"] = list(knowledge.unresolved_fields)
         text = (
@@ -108,4 +125,5 @@ class ContextBuilder:
             text=text, game_id=knowledge.game_id, version=knowledge.version,
             content_sha256=knowledge.content_sha256, role=role, scene_id=scene_id, char_budget=budget,
             included_documents=tuple(included), omitted_documents=tuple(omitted),
+            key_preset=knowledge.key_preset,
         )

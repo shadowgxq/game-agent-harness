@@ -228,7 +228,7 @@ def render_eval_report_markdown(
             "",
             "## 离线选择对照",
             "",
-            "| 模型/配置 | 数据分割 | 正确数/总数 | 合法返回数/总数 | 多候选子集 | wait/ask/stop误判 | P50/P95 (ms) | 显存峰值 |",
+            "| 模型/配置 | 数据分割 | 正确数/总数 | 合法返回数/总数 | 多候选子集 | wait/request_review/stop误判 | P50/P95 (ms) | 显存峰值 |",
             "|---|---|---|---|---|---|---|---|",
             (
                 f"| {model_label} | {split_name} | {summary.correct}/{summary.total} "

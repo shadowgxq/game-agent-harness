@@ -13,6 +13,3 @@ capture:
   backend: dxcam_desktop_duplication
 input:
   backend: fake
-manager:
-  provider: fixture
-  model: null

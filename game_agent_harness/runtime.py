@@ -23,6 +23,7 @@ class ManagerClient(Protocol):
     def create_plan(
         self, *, session_id: str, plan_generation: int, guard_epoch: int,
         observation: Observation, goal_hint: str, now_mono_ms: int,
+        image_bytes: Optional[bytes] = None,
     ) -> Plan: ...
 
 
@@ -32,6 +33,11 @@ class WorkerClient(Protocol):
         self, *, observation: Observation, plan: Plan, snapshot: CandidateSnapshot,
         now_mono_ms: int, image_bytes: Optional[bytes] = None,
     ) -> Choice: ...
+
+
+# Must recapture and independently check the selected option, including focus,
+# risk, scene and preconditions. None means the situation changed: discard it.
+ReviewAction = Callable[[CandidateOption], Optional[Observation]]
 
 
 class FixtureManager:
@@ -45,6 +51,7 @@ class FixtureManager:
     def create_plan(
         self, *, session_id: str, plan_generation: int, guard_epoch: int,
         observation: Observation, goal_hint: str, now_mono_ms: int,
+        image_bytes: Optional[bytes] = None,
     ) -> Plan:
         goal = goal_hint.strip() or self._default_goal
         return Plan(
@@ -107,6 +114,8 @@ class ActiveSkillExecution:
     target_samples: int = 0
     target_since_mono_ms: Optional[int] = None
     last_feedback_captured_mono_ms: int = -1
+    moved_at_ms: Optional[int] = None
+    click_deadline_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -128,13 +137,14 @@ class AgentRuntime:
     at most one terminal result, including stop/release-failure paths.
     """
 
-    _ACTIVE_SKILLS = frozenset({"traverse_edge", "move_short", "jump_short"})
+    _ACTIVE_SKILLS = frozenset({"traverse_edge", "move_short", "jump_short", "click_left"})
     _PASSIVE_SKILLS = frozenset({"wait_and_observe", "request_review", "stop"})
 
     def __init__(
         self, config: RuntimeConfig, clock: Clock, guard: RiskGuard, input_service: InputBackend,
         manager: Optional[ManagerClient] = None, worker: Optional[WorkerClient] = None,
         session_id: str = "session_default",
+        client_region: Optional[tuple[int, int, int, int]] = None,
     ) -> None:
         self._config = config
         self._clock = clock
@@ -143,6 +153,7 @@ class AgentRuntime:
         self._manager = manager or FixtureManager()
         self._worker = worker or RuleWorker()
         self._session_id = session_id
+        self._client_region = client_region
         self._lock = threading.RLock()
         self._step_lock = threading.Lock()
         self._plan_generation = 0
@@ -321,17 +332,22 @@ class AgentRuntime:
             cancel_callback=cancel_callback, evidence_callback=evidence_callback,
         )
 
-    def request_plan(self, observation: Observation, goal_hint: str = "") -> Plan:
+    def request_plan(
+        self, observation: Observation, goal_hint: str = "", image_bytes: Optional[bytes] = None,
+    ) -> Plan:
         with self._lock:
             self._sync_guard_state()
             self._plan_generation += 1
             generation = self._plan_generation
             epoch = self._guard.guard_epoch
-        return self._manager.create_plan(
-            session_id=self._session_id, plan_generation=generation, guard_epoch=epoch,
-            observation=copy.deepcopy(observation), goal_hint=goal_hint,
-            now_mono_ms=self._clock.now_mono_ms(),
-        )
+        request = {
+            "session_id": self._session_id, "plan_generation": generation, "guard_epoch": epoch,
+            "observation": copy.deepcopy(observation), "goal_hint": goal_hint,
+            "now_mono_ms": self._clock.now_mono_ms(),
+        }
+        if image_bytes is not None:
+            request["image_bytes"] = image_bytes
+        return self._manager.create_plan(**request)
 
     def _reject(self, item_type: str, reason: str, epoch: int) -> bool:
         self._rejections.append(RejectionRecord(
@@ -394,6 +410,9 @@ class AgentRuntime:
             return snapshot
 
     def accept_choice(self, choice: Choice, snapshot: CandidateSnapshot) -> bool:
+        return self._accept_choice(choice, snapshot, None)
+
+    def _accept_choice(self, choice: Choice, snapshot: CandidateSnapshot, reviewed: Optional[Observation]) -> bool:
         with self._lock:
             self._sync_guard_state()
             now = self._clock.now_mono_ms()
@@ -417,8 +436,18 @@ class AgentRuntime:
                 return self._reject("choice", "candidate_set_mismatch", choice.guard_epoch)
             if choice.observation_id != snapshot.observation_id:
                 return self._reject("choice", "observation_mismatch", choice.guard_epoch)
+            limit = self._config.runtime["max_observation_age_ms"]
+            if reviewed is not None:
+                if (reviewed.session_id != self._session_id or reviewed.is_duplicate_frame
+                        or not reviewed.capture_backend_healthy or reviewed.observation_id == snapshot.observation_id
+                        or not snapshot.created_mono_ms < reviewed.captured_mono_ms <= now
+                        or now - reviewed.captured_mono_ms > limit):
+                    return self._reject("choice", "invalid_action_review", choice.guard_epoch)
+                # The inference may take longer than a frame lease. Only the
+                # decision has a longer TTL. The input lease uses the NEW frame.
+                limit = self._config.worker["deadline_ms"]
             if (self._snapshot_capture_ms is None or snapshot.created_mono_ms > now
-                    or not 0 <= now - self._snapshot_capture_ms <= self._config.runtime["max_observation_age_ms"]):
+                    or not 0 <= now - self._snapshot_capture_ms <= limit):
                 return self._reject("choice", "snapshot_observation_expired", choice.guard_epoch)
             if choice.created_mono_ms < snapshot.created_mono_ms or choice.created_mono_ms > now or now >= choice.expires_mono_ms:
                 return self._reject("choice", "choice_expired_or_future", choice.guard_epoch)
@@ -438,6 +467,7 @@ class AgentRuntime:
         window_focused: bool = True, emergency_stop: bool = False,
         visible_alerts: Sequence[VisibleAlert] = (), cancel_callback: Optional[Callable[[], None]] = None,
         evidence_callback: Optional[Callable[[RiskEvent], None]] = None, skill_duration_ms: int = 120,
+        review_action: Optional[ReviewAction] = None,
     ) -> Optional[RiskEvent]:
         """Guard -> lease -> Worker -> RECHECK -> bounded input/visual feedback."""
         observation = copy.deepcopy(observation)
@@ -456,7 +486,7 @@ class AgentRuntime:
             return self._step_impl(
                 observation, candidate_options=candidate_options, window_focused=window_focused,
                 visible_alerts=visible_alerts, skill_duration_ms=skill_duration_ms,
-                image_bytes=image_bytes, **callbacks,
+                image_bytes=image_bytes, review_action=review_action, **callbacks,
             )
         finally:
             self._step_lock.release()
@@ -464,7 +494,7 @@ class AgentRuntime:
     def _step_impl(
         self, observation: Observation, *, candidate_options: Sequence[CandidateOption],
         window_focused: bool, visible_alerts: Sequence[VisibleAlert], skill_duration_ms: int,
-        image_bytes: Optional[bytes],
+        image_bytes: Optional[bytes], review_action: Optional[ReviewAction],
         cancel_callback: Optional[Callable[[], None]],
         evidence_callback: Optional[Callable[[RiskEvent], None]],
     ) -> Optional[RiskEvent]:
@@ -491,7 +521,11 @@ class AgentRuntime:
             if self._guard.state != GuardState.RUNNING or self._active_plan != plan:
                 return None
             if self._active_skill is not None:
+                if self._active_skill.moved_at_ms is not None:
+                    return self._confirm_click(self._active_skill, observation, candidate_options, **callbacks)
                 return self._advance_active_skill(observation, **callbacks)
+            if self._config.live_input and review_action is None:
+                return self._stop("missing_live_review", observation=observation, **callbacks)
             try:
                 snapshot = self.build_candidate_snapshot(observation, candidate_options)
             except Exception as exc:
@@ -506,8 +540,21 @@ class AgentRuntime:
             choice = self._worker.select_choice(**request)
         except Exception as exc:
             return self._stop("worker_error", observation=observation, detail=type(exc).__name__, **callbacks)
-        # Model/network time is untrusted. Do not reuse the pre-call clock or a
-        # refresh of the capture timestamp, and do not trust cached focus alone.
+        reviewed = None
+        if review_action is not None and isinstance(choice, Choice):
+            selected = snapshot.get(choice.choice)
+            if selected is None:
+                return self._stop("invalid_choice", observation=observation, **callbacks)
+            try:
+                reviewed = review_action(copy.deepcopy(selected))
+            except Exception as exc:
+                return self._stop("review_failed", observation=observation, detail=type(exc).__name__, **callbacks)
+            if reviewed is None or reviewed.scene_id != observation.scene_id:
+                with self._lock:
+                    self._reject("choice", "precondition_changed", choice.guard_epoch)
+                    self._active_snapshot = None
+                return None
+            observation = reviewed
         event = self._evaluate_guard_tick(
             observation, window_focused=window_focused, visible_alerts=visible_alerts, **callbacks,
         )
@@ -516,7 +563,7 @@ class AgentRuntime:
         with self._lock:
             if not isinstance(choice, Choice):
                 return self._stop("invalid_choice", observation=observation, **callbacks)
-            if not self.accept_choice(choice, snapshot):
+            if not self._accept_choice(choice, snapshot, reviewed):
                 return None
             # Resolve only our private immutable-in-practice snapshot, never a
             # mutable object retained by the Worker/caller.
@@ -552,10 +599,15 @@ class AgentRuntime:
                         observation=observation, force_stop_session=option.skill == "stop", **callbacks,
                     )
                 return None
-            key = option.args.get("key")
+            click = option.skill == "click_left"
+            key = "mouse_left" if click else option.args.get("key")
             if option.skill not in self._ACTIVE_SKILLS or not isinstance(key, str) or not key.strip():
                 return self._stop("unsupported_skill_or_key", observation=observation, status=SkillStatus.FAILED, **callbacks)
-            target = option.args.get("target_platform")
+            effect = "target_effect" in option.args
+            target = option.args.get("target_effect" if effect else "target_platform")
+            field = "observed_effect" if effect else "platform_id"
+            if self._config.live_input and (not target or target == observation.player_state.get(field)):
+                return self._stop("missing_distinct_visual_target", observation=observation, **callbacks)
             if target is not None and (not isinstance(target, str) or not target.strip()):
                 return self._stop("invalid_target_platform", observation=observation, status=SkillStatus.FAILED, **callbacks)
             skill.held_control_id = key.lower()
@@ -572,6 +624,21 @@ class AgentRuntime:
                     session_id=self._session_id, guard_epoch=skill.guard_epoch, observation=observation,
                     max_observation_age_ms=self._config.runtime["max_observation_age_ms"],
                 )
+                if click:
+                    point = option.args.get("client_point")
+                    if (self._client_region is None or not isinstance(point, (list, tuple))
+                            or len(point) != 2 or any(type(v) is not int for v in point)):
+                        raise InputRejectedError("Missing calibrated client point")
+                    left, top, right, bottom = self._client_region
+                    x, y = left + point[0], top + point[1]
+                    if not (left <= x < right and top <= y < bottom):
+                        raise InputRejectedError("Point outside bound client")
+                    skill.click_deadline_ms = min(choice.expires_mono_ms, plan.expires_mono_ms,
+                                                  now + self._config.runtime["max_observation_age_ms"])
+                    self._input.move_cursor(x, y, session_id=skill.session_id, guard_epoch=skill.guard_epoch,
+                                            expires_mono_ms=skill.click_deadline_ms)
+                    skill.moved_at_ms = self._clock.now_mono_ms()
+                    return None
                 self._input.press(
                     skill.held_control_id, kind="key", press_id=skill.press_id,
                     session_id=skill.session_id, guard_epoch=skill.guard_epoch,
@@ -580,6 +647,42 @@ class AgentRuntime:
             except Exception as exc:
                 detail = str(exc) if isinstance(exc, InputRejectedError) else type(exc).__name__
                 return self._stop("input_rejected", observation=observation, detail=detail, status=SkillStatus.FAILED, **callbacks)
+        return None
+
+    def _confirm_click(self, skill, observation, options, **callbacks):
+        """A move never implies a click. Require the same legal edge after moving."""
+        now = self._clock.now_mono_ms()
+        if now >= skill.click_deadline_ms:
+            return self._stop("click_expired", observation=observation, **callbacks)
+        if observation.is_duplicate_frame or observation.captured_mono_ms <= skill.moved_at_ms:
+            return None
+        if skill.option not in options or observation.observation_id == skill.origin_observation_id:
+            return self._stop("click_target_changed", observation=observation, **callbacks)
+        # The pulse starts at actual button down, not at cursor movement.
+        delta = now - skill.started_mono_ms
+        skill.expires_mono_ms += delta
+        skill.feedback_deadline_mono_ms += delta
+        skill.moved_at_ms = None
+        try:
+            self._input.press("mouse_left", kind="mouse_button", press_id=skill.press_id,
+                              session_id=skill.session_id, guard_epoch=skill.guard_epoch,
+                              expires_mono_ms=skill.expires_mono_ms + 20)
+        except Exception as exc:
+            return self._stop("input_rejected", observation=observation, detail=type(exc).__name__,
+                              status=SkillStatus.FAILED, **callbacks)
+        return None
+
+    def release_due(self) -> Optional[RiskEvent]:
+        """Release on time even between frames. Never synthesize fresh feedback."""
+        with self._lock:
+            self._sync_guard_state()
+            skill = self._active_skill
+            if (skill is not None and skill.moved_at_ms is None and not skill.input_completed
+                    and self._clock.now_mono_ms() >= skill.expires_mono_ms):
+                try:
+                    self._release_active_input(skill)
+                except Exception as exc:
+                    return self._stop("release_failed", detail=type(exc).__name__)
         return None
 
     def _release_active_input(self, skill: ActiveSkillExecution) -> None:
@@ -614,7 +717,10 @@ class AgentRuntime:
         self._sync_guard_state()
         if self._active_skill is not skill:
             return None
-        target = skill.option.args.get("target_platform")
+        effect = "target_effect" in skill.option.args
+        target_key = "target_effect" if effect else "target_platform"
+        observed_key = "observed_effect" if effect else "platform_id"
+        target = skill.option.args.get(target_key)
         if target is None:
             # Backward-compatible pulse result, expressly NOT an edge traversal
             # or game success claim. CLI/reporting must keep this scope distinct.
@@ -629,8 +735,8 @@ class AgentRuntime:
                 and observation.captured_mono_ms >= skill.expires_mono_ms):
             skill.last_feedback_captured_mono_ms = observation.captured_mono_ms
             visible_target = (
-                observation.player_state.get("platform_id") == target
-                and "platform_id" not in observation.unknown_fields
+                observation.player_state.get(observed_key) == target
+                and observed_key not in observation.unknown_fields
                 and observation.player_state.get("grounded", True) is not False
             )
             if visible_target:
@@ -647,8 +753,8 @@ class AgentRuntime:
         if skill.target_samples >= self._config.runtime["landing_samples"] and stable_ms >= self._config.runtime["target_stable_ms"]:
             self._active_skill = None
             self._record_terminal(skill, SkillStatus.SUCCEEDED, {
-                "success_scope": "visible_target_platform", "game_outcome_confirmed": True,
-                "target_platform": target, "target_samples": skill.target_samples,
+                "success_scope": "visible_effect" if effect else "visible_target_platform",
+                "game_outcome_confirmed": True, target_key: target, "target_samples": skill.target_samples,
                 "target_stable_ms": stable_ms, "observation_id": observation.observation_id,
                 "frame_ref": observation.frame_ref, "verification_source": "screen_pixels",
             }, skill.release_status)
@@ -658,7 +764,7 @@ class AgentRuntime:
             blocked = self.record_edge_failure(edge_id) if isinstance(edge_id, str) else False
             self._record_terminal(skill, SkillStatus.FAILED, {
                 "reason": "target_not_verified", "success_scope": "none", "game_outcome_confirmed": False,
-                "target_platform": target, "edge_blocked": blocked, "requires_replan": True,
+                target_key: target, "edge_blocked": blocked, "requires_replan": True,
             }, skill.release_status)
             self._active_plan = None
             self._active_snapshot = None
@@ -673,7 +779,9 @@ class AgentRuntime:
             if skill is None:
                 return
             self._release_active_input(skill)
-            if status == SkillStatus.SUCCEEDED and skill.option.args.get("target_platform") is not None:
+            if status == SkillStatus.SUCCEEDED and any(
+                skill.option.args.get(k) is not None for k in ("target_platform", "target_effect")
+            ):
                 raise ValueError("Target-bearing skills require visible feedback verification")
             self._active_skill = None
             evidence = {**evidence, "success_scope": "input_sequence_only", "game_outcome_confirmed": False}

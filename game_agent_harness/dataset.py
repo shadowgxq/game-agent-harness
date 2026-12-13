@@ -666,6 +666,8 @@ def serialize_choice_input(
             raise DatasetValidationError("Prompt candidates must have distinct valid IDs")
         seen_ids.add(option.id)
         _validate_input_payload(option.args, "candidate args")
+        if context_builder is not None and "key" in option.args:
+            context_builder.check_candidate_key(option.id, option.skill, option.args["key"])
         lines.append(f"- {option.id} | skill={option.skill} | args={_json_text(option.args)} | {option.description}")
     if context_builder is not None:
         context = context_builder.build(

@@ -2,22 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
-from game_agent_harness.budget import BudgetTracker
 from game_agent_harness.cli import main
-from game_agent_harness.clock import FakeClock
-from game_agent_harness.config import load_runtime_config
-from game_agent_harness.context_builder import ContextBuilder
-from game_agent_harness.contracts import Observation
 from game_agent_harness.dataset import freeze_dataset_bundle
 from game_agent_harness.knowledge import load_game_knowledge
-from game_agent_harness.manager import ManagerError, OpenAIManagerClient, build_manager_client
 from tests.test_dataset_and_evals import _build_fixture_samples
-
 
 ROOT = Path(__file__).resolve().parent.parent
 PROFILE = ROOT / "games/maplestory_n/profile.yaml"
@@ -26,38 +21,58 @@ OVERLAY = ROOT / "configs/maplestory_offline.yaml"
 SCENE = ROOT / "configs/scenes/maplestory_n_generic.yaml"
 
 
-def test_manager_receives_reference_without_turning_it_into_observed_state() -> None:
-    builder = ContextBuilder(load_game_knowledge(PROFILE))
+@pytest.mark.parametrize("reply", ["wait", "not_an_option"])
+def test_offline_image_uses_scene_candidates_and_closes_owned_worker(tmp_path, monkeypatch, capsys, reply):
+    image = tmp_path / "still.png"
+    Image.new("RGB", (640, 360)).save(image)
+    closed = []
     calls = []
+
+    class Model:
+        def ensure_url(self):
+            return "http://127.0.0.1:7777/v1/chat/completions"
+
+        def close(self):
+            closed.append(True)
 
     def transport(url, headers, payload, timeout_s):
         calls.append(payload)
-        return {"output_text": json.dumps({"goal": "复核当前位置", "subgoals": [], "plan_ttl_ms": 1000})}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"choice": reply})}}]}
 
-    client = OpenAIManagerClient(
-        api_key="test-only-not-a-real-key", model="fixture-model",
-        budget_tracker=BudgetTracker(FakeClock(), max_session_usd=1, max_calls_rolling_hour=5),
-        context_builder=builder, transport=transport,
-    )
-    observation = Observation("obs", "session", 0, "fixture.png", scene_id="maplestory_n_generic",
-                              player_state={"hp_ratio": None}, unknown_fields=("hp_ratio", "player_pos"))
-    plan = client.create_plan(session_id="session", plan_generation=1, guard_epoch=1,
-                              observation=observation, goal_hint="研究单张地图", now_mono_ms=0)
-    request = json.loads(calls[0]["input"][1]["content"])
-    assert request["player_state"] == {"hp_ratio": None}
-    assert request["unknown_fields"] == ["hp_ratio", "player_pos"]
-    assert "ReferenceDocument: scene" in request["game_knowledge"]["reference_text"]
-    assert request["game_knowledge"]["content_sha256"] == builder.knowledge.content_sha256
-    assert plan.goal == "复核当前位置"
-    assert client.audit_log[0]["game_knowledge"]["context_sha256"] == request["game_knowledge"]["context_sha256"]
-    assert "reference_text" not in json.dumps(client.audit_log)
-    assert "test-only-not-a-real-key" not in json.dumps(client.audit_log)
+    monkeypatch.setattr("game_agent_harness.cli.LocalObserverModel", Model)
+    monkeypatch.setattr("game_agent_harness.worker._default_worker_transport", transport)
+    goal = "靠近小地图目标 x=160"
+    rc = main(["eval", "image", "--image", str(image), "--goal", goal,
+               "--scene-config", str(SCENE), "--game-profile", str(PROFILE)])
+    assert closed == [True]
+    picture, prompt = calls[0]["messages"][0]["content"]
+    assert picture["type"] == "image_url"
+    assert "GameKnowledge" in prompt["text"] and f"Goal: {goal}\n" in prompt["text"]
+    assert "UnknownFields: player_pos, platform_id, velocity" in prompt["text"]
+    captured = capsys.readouterr()
+    assert "base64" not in captured.out + captured.err
+    if reply == "wait":
+        assert rc == 0, captured.err
+        result = json.loads(captured.out)
+        assert result["choice"] == reply and result["live_input"] is False
+        assert result["candidates"] == ["move_left", "move_right", "jump", "wait", "request_review"]
+        assert result["game_knowledge"]["content_sha256"] == load_game_knowledge(PROFILE).content_sha256
+        assert result["calibration_status"] == "incomplete"
+    else:
+        assert rc == 2 and not captured.out and "not in snapshot" in captured.err
 
 
-def test_manager_factory_rejects_a_different_runtime_game() -> None:
-    builder = ContextBuilder(load_game_knowledge(PROFILE))
-    with pytest.raises(ManagerError, match="runtime game_id"):
-        build_manager_client(load_runtime_config(BASE_CONFIG), FakeClock(), context_builder=builder)
+def test_offline_image_honors_risk_template_before_model_start(tmp_path, monkeypatch, capsys):
+    image = tmp_path / "risk.png"
+    Image.new("RGB", (64, 48)).save(image)
+    digest = hashlib.sha256(image.read_bytes()).hexdigest()
+    scene = tmp_path / "scene.yaml"
+    scene.write_text("scene_id: fixture\nclient_size: [64, 48]\nrisk_templates:\n"
+                     f"  - {{name: risk, alert_kind: warning, content_sha256: '{digest}'}}\n")
+    monkeypatch.setattr("game_agent_harness.cli.LocalObserverModel", lambda: pytest.fail("started model"))
+    assert main(["eval", "image", "--image", str(image), "--goal", "observe",
+                 "--scene-config", str(scene)]) == 2
+    assert "risk template" in capsys.readouterr().err
 
 
 def test_cli_validate_preview_and_pin_are_offline(capsys) -> None:

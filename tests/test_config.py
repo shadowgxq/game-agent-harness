@@ -32,7 +32,7 @@ def test_load_repository_runtime_configs_and_overlays() -> None:
     assert cfg.schema_version == 3
     assert cfg.mode == "observe"
     assert cfg.live_input is False
-    assert cfg.manager["provider"] == "fixture"
+    assert cfg.manager["sol"] != cfg.manager["luna"]
     assert cfg.input["backend"] == "fake"
 
     cfg_8gb = load_runtime_config(
@@ -52,14 +52,8 @@ def test_load_repository_runtime_configs_and_overlays() -> None:
     assert cfg_maple.live_input is False
     assert cfg_maple.input["backend"] == "fake"
 
-    cloud_maple = load_runtime_config(
-        CONFIGS_DIR / "ori2.yaml",
-        game_overlay_path=CONFIGS_DIR / "maplestory_offline_cloud.yaml",
-    )
-    assert cloud_maple.manager["provider"] == "openai"
-    assert cloud_maple.environment["kind"] == "offline_recording"
-    assert cloud_maple.live_input is False
-    assert cloud_maple.input["backend"] == "fake"
+    with pytest.raises(ValueError):
+        load_runtime_config(CONFIGS_DIR / "ori2.yaml", cli_overrides={"manager": {"provider": "openai"}})
 
     maple_observe = load_runtime_config(
         CONFIGS_DIR / "ori2.yaml", game_overlay_path=CONFIGS_DIR / "maplestory_window_observe.yaml",

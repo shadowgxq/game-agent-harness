@@ -1,0 +1,112 @@
+# Operators grant semantic capabilities. No paths, keys or tactics are supplied by a model.
+character_stage: null
+public:
+  edition: MapleStory N
+  region: global
+  build: null
+  refresh_days: 30
+  domains: [docs.maplestoryn.io]
+  class_topics: [class_play]
+  topic_aliases:
+    runes: [rune, curse, 符文, 诅咒]
+    skills: [技能, 冷却]
+    advancement: [转职]
+    hunting: [练级]
+    presets: [预设]
+  topics:
+    class_play: 当前职业阶段的常用主攻、适用条件及效果核对方法
+    runes: 符文使用条件、诅咒效果与可见的成功信号
+    skills: 主动技能的使用条件、冷却与快捷栏说明
+    advancement: 职业阶段与转职条件
+    hunting: 练级地图选择与角色等级限制
+    presets: 快捷键预设切换及生效条件
+
+scopes:
+  navigation: [move_left, move_right, jump, expand_tracker]
+  training: [move_left, move_right, jump, primary_skill, wings, scurvy_summons, siege_bomber, pickup]
+  observation: []
+
+# Each tap and repeat gap gets its own bounded offset. A held modifier
+# starts 0..lead_max_ms before the first tap and spans the complete chord.
+button_timing: {pulse_jitter_ms: 8, gap_jitter_ms: 5, lead_max_ms: 4}
+
+# Watchdogs only. Normal walks end when the requested displacement is visible.
+walk_limits: {stall_ms: 700, timeout_ms: 5000}
+
+# Semantic gestures. Only the named task scope can offer them, and every
+# component must resolve through the active preset. No route or target here.
+hold_controls: [platform_down]
+gestures:
+  training:
+    double_jump: {description: 无方向连跳, tap: jump, repeat: 2, gap_ms: 75}
+    jump_left: {description: 向左横移连跳, hold: move_left, tap: jump, repeat: 2, gap_ms: 75}
+    jump_right: {description: 向右横移连跳, hold: move_right, tap: jump, repeat: 2, gap_ms: 75}
+    drop_through: {description: 向下跳至下层平台, hold: platform_down, tap: jump}
+    attack_left: {description: 按住左方向使用主攻, hold: move_left, tap: primary_skill}
+    attack_right: {description: 按住右方向使用主攻, hold: move_right, tap: primary_skill}
+
+# Additional player demonstrations only. These never extend the Agent's input scope.
+demonstration_actions:
+  platform_down: 下方向
+  platform_up: 上方向
+  basic_attack: 基础攻击
+  rapid_blast: Rapid Blast
+  recoil_shot: Recoil Shot · 位移射击
+  roll_of_the_dice: Roll of the Dice
+  restore_hp: 恢复生命
+  shortcut_2: 数字键 2 快捷栏
+  shortcut_3: 数字键 3 快捷栏
+  shortcut_4: 数字键 4 快捷栏
+  sit: 坐下
+  interact: NPC / 采集
+  character_info: 角色信息
+  equipment: 装备窗口
+  inventory: 道具
+  quests: 任务
+  skills: 技能
+  world_map: 大地图
+  minimap: 小地图
+  party: 队伍
+  friends: 好友
+  settings: 设置
+  guide: 向导
+  menu: 菜单
+  system_settings: 系统设置
+  events: 活动
+  collection: 图鉴
+  boss: 首领
+  shortcut_f5: F5 快捷键
+  maple_legion: Maple Legion
+  shortcut_f7: F7 快捷键
+  shortcut_f8: F8 快捷键
+  battle_analysis: 战斗分析
+  screenshot: 截屏
+  quick_move: 快速移动
+  key_settings: 快捷键设置
+  family: 家族
+  tips: 提示
+  shortcut_semicolon: 分号快捷键
+  chat_open: 打开聊天并结束示范
+  channel: 频道
+  shortcut_insert: Insert 快捷键
+  shortcut_home: Home 快捷键
+  shortcut_pageup: Page Up 快捷键
+  shortcut_delete: Delete 快捷键
+  shortcut_end: End 快捷键
+
+# Time bounds are for a single actuator pulse and a fresh feedback frame.
+actions:
+  move_left: {description: 同平台向左移动指定距离, settle: 320, effect: progress_left}
+  move_right: {description: 同平台向右移动指定距离, settle: 320, effect: progress_right}
+  jump: {description: 无方向单跳, pulse: 90, settle: 700}
+  expand_tracker: {description: 展开历程任务提示, pulse: 55, settle: 450, effect: tracker_open}
+  primary_skill: {description: 玩家当前主攻技能, pulse: 110, settle: 670, slot: true}
+  wings: {description: 高跳, pulse: 426.5, pulse_jitter_ms: 5, settle: 1080, slot: true}
+  siege_bomber: {description: 定点召唤, pulse: 110, settle: 670, slot: true}
+  scurvy_summons: {description: 随行召唤, pulse: 110, settle: 670, slot: true}
+  pickup: {description: 拾取, pulse: 95, settle: 350}
+health_required: [training]
+resources: {min_hp: 0.60, min_mp: 0.18}
+signals: [unknown, normal, obstructed, warning, rune, curse, buff, other]
+targets: [unknown, left, right, both, above, below, upper_left, upper_right, lower_left, lower_right, none]
+

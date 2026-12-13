@@ -23,8 +23,8 @@ default_skills:
     skill: wait_and_observe
     args: {}
     description: "暂不动作并等待下一帧"
-  - id: ask
+  - id: request_review
     skill: request_review
     args: {}
-    description: "请求人工检查"
+    description: "报告当前画面中的阻碍"
 risk_templates: []

@@ -55,16 +55,16 @@ worker:
   max_inflight: 1
   checkpoint_manifest: null
 manager:
-  provider: fixture
-  model: null
-  model_env: MANAGER_MODEL
-  reasoning_effort: null
-  reasoning_effort_env: MANAGER_REASONING_EFFORT
+  sol: gpt-6.1-sol
+  luna: gpt-6-luna
+  research: gpt-6-luna
   review_check_s: 30
-  deadline_ms: 5000
-  max_output_tokens: 1024
-  max_inflight: 1
-  automatic_retries: 0
+  deadline_ms: 30000
+  plan_ttl_s: 120
+  search_timeout_s: 8
+  search_queries: 2
+  search_cooldown_s: 1800
+  search_sources: 2
 risk_guard:
   required: true
   manual_rearm_required: true

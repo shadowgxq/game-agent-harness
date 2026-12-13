@@ -47,7 +47,7 @@ def _default_generic_candidates() -> list[dict[str, Any]]:
         CandidateOption("move_left", "move_short", {"key": "left"}, "短按左键向左移动").to_dict(),
         CandidateOption("jump", "jump_short", {"key": "space"}, "短按空格跳跃").to_dict(),
         CandidateOption("wait", "wait_and_observe", {}, "松键并等待可靠新画面").to_dict(),
-        CandidateOption("ask", "request_review", {}, "请求复查当前路线").to_dict(),
+        CandidateOption("request_review", "request_review", {}, "报告路线问题").to_dict(),
     ]
 
 
@@ -67,8 +67,8 @@ def _load_candidates_from_scene(scene_config_path: Optional[Path]) -> list[dict[
     existing_ids = {item["id"] for item in items}
     if "wait" not in existing_ids:
         items.append(CandidateOption("wait", "wait_and_observe", {}, "松键并等待可靠新画面").to_dict())
-    if "ask" not in existing_ids:
-        items.append(CandidateOption("ask", "request_review", {}, "请求复查当前路线").to_dict())
+    if "request_review" not in existing_ids:
+        items.append(CandidateOption("request_review", "request_review", {}, "报告路线问题").to_dict())
     return items
 
 
@@ -327,7 +327,9 @@ def generate_annotation_csv(
     if type(start_index) is not int or start_index <= 0 or not isinstance(default_goal, str) or not default_goal.strip():
         raise DatasetValidationError("A non-empty goal and positive start_index are required")
     _safe_component(id_prefix, "id_prefix")
-    candidates_json = _json_text(_load_candidates_from_scene(scene_config_path))
+    demo = index.get("demonstration") if scene_config_path is None else None
+    candidates = demo["candidates"] if demo else _load_candidates_from_scene(scene_config_path)
+    candidates_json = _json_text(candidates)
     rows = []
     for offset, frame in enumerate(frames):
         if not isinstance(frame, dict):
@@ -346,6 +348,11 @@ def generate_annotation_csv(
             "review_status": "pending", "is_risk_or_sensitive": "", "notes": "",
             "scene_id": "", "unknown_fields_json": "[]", "visible_state_json": "{}",
         })
+        if demo:
+            # Timing and overlaps belong to the human review, never to the model prompt.
+            proposal = frame["demonstration"]
+            row.update(candidate_source="key_preset_template", scene_id=demo["scene_id"],
+                       choice=proposal["suggestion"], notes="示范 " + _json_text(proposal["actions"]))
         rows.append(row)
     if csv_out_path.exists():
         raise DatasetValidationError("Annotation CSV already exists; refusing to erase human review")

@@ -186,6 +186,8 @@ class InputBackend(Protocol):
         max_observation_age_ms: int,
     ) -> InputLease: ...
 
+    def finish_lease(self, *, session_id: str, guard_epoch: int) -> None: ...
+
     def revoke_lease(self, new_guard_epoch: int) -> None: ...
 
     def press(
@@ -435,6 +437,19 @@ class _LeasedInputService:
             })
             return replace(lease)
 
+    def finish_lease(self, *, session_id: str, guard_epoch: int) -> None:
+        """End a completed input pulse without revoking the running guard epoch."""
+        with self._lock:
+            fault = self._check_safety_locked()
+            if fault is not None:
+                raise InputRejectedError(fault.reason)
+            lease = self._active_lease
+            if (self._held or lease is None or lease.revoked
+                    or lease.session_id != session_id or lease.guard_epoch != guard_epoch):
+                raise InputRejectedError("Cannot finish an unconfirmed input lease")
+            self._active_lease = None
+            self._record("lease_finish", guard_epoch=guard_epoch)
+
     def revoke_lease(self, new_guard_epoch: int) -> None:
         with self._lock:
             if type(new_guard_epoch) is not int or new_guard_epoch < 0:
@@ -551,6 +566,8 @@ class _LeasedInputService:
                                            expires_mono_ms=expires_mono_ms, event_type="mouse_move")
             try:
                 accepted = self._send_move(x, y)
+            except InputRejectedError:
+                raise
             except Exception as exc:
                 raise InputRejectedError("Cursor move API state unknown") from exc
             if not accepted:

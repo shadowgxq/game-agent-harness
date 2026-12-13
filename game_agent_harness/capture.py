@@ -143,6 +143,8 @@ class WindowsDesktopCaptureSource:
         output_index: int = 0,
         target_fps: int = 20,
         camera_factory: Optional[Callable[[], object]] = None,
+        frame_transform: Optional[Callable] = None,
+        uncompressed: bool = False,
     ) -> None:
         from game_agent_harness.clock import SystemClock
 
@@ -160,6 +162,8 @@ class WindowsDesktopCaptureSource:
             )
         self._clock = clock
         self._backend = backend
+        self._frame_transform = frame_transform
+        self._uncompressed = uncompressed
         self._latest: Optional[CapturedFrame] = None
         self._last_polled: Optional[str] = None
         self._failure: Optional[str] = None
@@ -201,10 +205,17 @@ class WindowsDesktopCaptureSource:
                 captured_ms = math.floor(now_mono_ms - (now_qpc_s - timestamp_s) * 1000)
                 if captured_ms < 0:
                     raise CaptureError("DXGI timestamp outside the current clock domain")
+                if self._frame_transform is not None:
+                    frame = self._frame_transform(frame)
                 height, width = frame.shape[:2]
-                ok, encoded = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                # A local lossless BMP avoids spending the input freshness window
+                # compressing and then decompressing the very same pixels.
+                if self._uncompressed:
+                    ok, encoded = cv2.imencode(".bmp", frame)
+                else:
+                    ok, encoded = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
                 if not ok:
-                    raise CaptureError("DXGI frame could not be PNG encoded")
+                    raise CaptureError("DXGI frame could not be encoded")
                 raw = encoded.tobytes()
                 frame_id = f"win_frame_{next(counter)}"
                 with self._lock:

@@ -179,36 +179,16 @@ class LlamaCppWorkerClient:
             expected_hash = self._expected_frame_hashes.get(observation.frame_ref)
             if expected_hash is None:
                 raise DatasetValidationError("Worker image is absent from the frozen file list")
-        content = [
-            {"type": "image_url", "image_url": {"url": _encode_image_data_url(image_bytes, expected_hash)}},
-            {"type": "text", "text": prompt_text},
-        ]
-
-        payload: dict[str, Any] = {
-            "model": self._model,
-            "temperature": 0.0,
-            "stream": False,
-            "max_tokens": self._max_tokens,
-            "response_format": {"type": "json_schema", "json_schema": {
-                "name": "skill_choice_v1", "strict": True, "schema": {
-                    "type": "object", "additionalProperties": False,
-                    "required": ["choice"], "properties": {
-                        "choice": {"type": "string", "enum": list(snapshot.option_ids())},
-                    },
+        raw_text = self.request_visual_json(
+            prompt_text=prompt_text, image_bytes=image_bytes, started=started, name="skill_choice_v1",
+            expected_hash=expected_hash,
+            schema={
+                "type": "object", "additionalProperties": False,
+                "required": ["choice"], "properties": {
+                    "choice": {"type": "string", "enum": list(snapshot.option_ids())},
                 },
-            }},
-            "chat_template_kwargs": {"enable_thinking": self._enable_thinking},
-            "messages": [{"role": "user", "content": content}],
-        }
-        headers = {"Content-Type": "application/json"}
-
-        remaining_s = self._deadline_ms / 1000.0 - (time.perf_counter() - started)
-        if remaining_s <= 0:
-            raise WorkerDeadlineError("Worker deadline exceeded during request preparation")
-        resp = self._transport(self._url, headers, payload, remaining_s)
-        if (time.perf_counter() - started) * 1000 >= self._deadline_ms:
-            raise WorkerDeadlineError("Worker response arrived after the deadline")
-        raw_text = self._extract_text(resp)
+            },
+        )
         chosen_id = parse_choice_json(raw_text)
         if chosen_id is None:
             self._audit_log.append(
@@ -254,6 +234,41 @@ class LlamaCppWorkerClient:
             expires_mono_ms=now_mono_ms + self._deadline_ms,
             source=f"llama_cpp:{self._model}",
         )
+
+    def request_visual_json(
+        self, *, prompt_text: str, image_bytes: bytes, started: float,
+        name: str, schema: dict[str, Any], expected_hash: Optional[str] = None,
+        output_tokens: int | None = None,
+    ) -> str:
+        """Shared local vision transport. Each caller validates its own response."""
+        content = [
+            {"type": "image_url", "image_url": {"url": _encode_image_data_url(image_bytes, expected_hash)}},
+            {"type": "text", "text": prompt_text},
+        ]
+
+        return self._request_json(content, name, schema, started, output_tokens)
+
+    def _request_json(self, content, name, schema, started, output_tokens):
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "temperature": 0.0,
+            "stream": False,
+            "max_tokens": output_tokens or self._max_tokens,
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": name, "strict": True, "schema": schema,
+            }},
+            "chat_template_kwargs": {"enable_thinking": self._enable_thinking},
+            "messages": [{"role": "user", "content": content}],
+        }
+        headers = {"Content-Type": "application/json"}
+
+        remaining_s = self._deadline_ms / 1000.0 - (time.perf_counter() - started)
+        if remaining_s <= 0:
+            raise WorkerDeadlineError("Worker deadline exceeded during request preparation")
+        resp = self._transport(self._url, headers, payload, remaining_s)
+        if (time.perf_counter() - started) * 1000 >= self._deadline_ms:
+            raise WorkerDeadlineError("Worker response arrived after the deadline")
+        return self._extract_text(resp)
 
     @staticmethod
     def _extract_text(resp: Mapping[str, Any]) -> str:

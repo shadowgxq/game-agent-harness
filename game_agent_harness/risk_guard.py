@@ -69,8 +69,8 @@ class RiskGuard:
     ) -> None:
         if type(max_observation_age_ms) is not int or max_observation_age_ms <= 0:
             raise ValueError("max_observation_age_ms must be a positive integer")
-        if not set(allowed_live_environment_kinds) <= {"single_player", "sandbox"}:
-            raise ValueError("Live input can only be allowed in single_player or sandbox")
+        if not set(allowed_live_environment_kinds) <= {"single_player", "sandbox", "maplestory_n_window"}:
+            raise ValueError("Unsupported live input environment")
         if release_failure_action != "stop":
             raise ValueError("Unconfirmed release must stop the session")
         self._clock = clock

@@ -1,11 +1,13 @@
-"""Read-only enumeration of visible top-level Windows windows."""
+"""Locate Windows desktop windows and request foreground for a selected game."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import ctypes
 import ctypes.wintypes
 import sys
+from dataclasses import dataclass
 from typing import Protocol
+
+MAPLE_TITLE = "MapleStory N"
 
 
 @dataclass(frozen=True)
@@ -13,6 +15,8 @@ class WindowInfo:
     hwnd: int
     title: str
     region: tuple[int, int, int, int]
+    pid: int = 0
+    minimized: bool = False
 
     @property
     def width(self) -> int:
@@ -23,7 +27,27 @@ class WindowInfo:
         return self.region[3] - self.region[1]
 
     def __str__(self) -> str:
-        return f"{self.title} · {self.width}×{self.height}"
+        size = "已最小化" if self.minimized else f"{self.width}×{self.height}"
+        return f"{self.title} · {size} · #{self.hwnd}"
+
+
+def resolve_window(windows: list[WindowInfo], target: WindowInfo, *, reconnect=False) -> WindowInfo | None:
+    """Only read-only capture may follow a unique replacement in the original process."""
+    matches = [w for w in windows if w.title == target.title and w.pid == target.pid]
+    for window in matches:
+        if window.hwnd == target.hwnd:
+            return window
+    if reconnect and target.pid and len(matches) == 1 and not any(w.hwnd == target.hwnd for w in windows):
+        return matches[0]
+    return None
+
+
+def maple_window(windows, hwnd=None, pid=None):
+    matches = [w for w in windows if w.title == MAPLE_TITLE
+               and (hwnd is None or w.hwnd == hwnd) and (pid is None or w.pid == pid)]
+    if len(matches) != 1:
+        raise ValueError("未找到指定的 MapleStory N 窗口，或存在多个同名窗口。请重新选择。")
+    return matches[0]
 
 
 class WindowApi(Protocol):
@@ -74,8 +98,11 @@ class _NativeWindowApi:
                 return True
             left, top = origin.x, origin.y
             right, bottom = left + rect.right - rect.left, top + rect.bottom - rect.top
-            if right > left and bottom > top:
-                windows.append(WindowInfo(int(hwnd), title.value, (left, top, right, bottom)))
+            minimized = bool(user32.IsIconic(ctypes.c_void_p(hwnd)))
+            if minimized or (right > left and bottom > top):
+                pid = ctypes.wintypes.DWORD()
+                user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+                windows.append(WindowInfo(int(hwnd), title.value, (left, top, right, bottom), pid.value, minimized))
             return True
 
         user32.EnumWindows(callback_type(visit), 0)
@@ -91,14 +118,35 @@ def foreground_window() -> int:
     """Return the foreground HWND for focus checks without reading game state."""
     if sys.platform != "win32":
         raise OSError("前台窗口检查仅支持 Windows")
-    return int(ctypes.windll.user32.GetForegroundWindow() or 0)  # type: ignore[attr-defined]
+    get_foreground = ctypes.windll.user32.GetForegroundWindow  # type: ignore[attr-defined]
+    get_foreground.restype = ctypes.c_void_p
+    return int(get_foreground() or 0)
+
+
+def request_maple_foreground(target: WindowInfo) -> None:
+    """One best-effort request. The task must independently verify focus before capture or input."""
+    api = ctypes.windll.user32
+    hwnd = ctypes.wintypes.HWND(target.hwnd)
+    pid = ctypes.wintypes.DWORD()
+    title = ctypes.create_unicode_buffer(len(MAPLE_TITLE) + 2)
+    if (not target.hwnd or not target.pid or target.title != MAPLE_TITLE
+            or not api.IsWindowVisible(hwnd)
+            or not api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or pid.value != target.pid
+            or not api.GetWindowTextW(hwnd, title, len(title)) or title.value != MAPLE_TITLE):
+        raise ValueError("游戏窗口已变化，请重新选择。")
+    if api.GetAsyncKeyState(0x7B) & 0x8000:
+        raise ValueError("manual_takeover")
+    if api.IsIconic(hwnd):
+        api.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+    if foreground_window() != target.hwnd:
+        api.SetForegroundWindow(hwnd)
 
 
 def enable_per_monitor_dpi_awareness() -> None:
     """Request physical-pixel window coordinates before capture initialization."""
     if sys.platform != "win32":
         raise OSError("DPI awareness setup only supports Windows")
-    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
     set_awareness = user32.SetProcessDpiAwarenessContext
     set_awareness.argtypes = [ctypes.c_void_p]
     set_awareness.restype = ctypes.c_bool

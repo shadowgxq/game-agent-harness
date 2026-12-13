@@ -1,13 +1,8 @@
 # 数据采集、标注、基线评估与 LoRA 训练操作手册（V3.0）
 
-本手册面向“**直接采集原始素材 → 用现成 CLI 一键跑完整个数据与训练流程**”，不需要再写额外胶水脚本。
+本手册演示如何用 CLI 导入素材、审核标签、冻结数据和评估模型。按任务选择数据规模，训练参数可参考 [dataset_500.yaml](../configs/dataset_500.yaml)。
 
-> **强制边界提醒**
-> - 游戏素材只能来自**操作系统可见画面**（非注入录屏或合法离线录像/截图）；禁止内存读写、DLL 注入、OBS Game Capture 注入式采集、封包拦截。
-> - 原始视频、截图、标注表、模型权重和 `.env` 均已被 `.gitignore` 忽略，**不要提交进 Git**。
-> - 含登录、密码、聊天、验证码、账号警告、钱包/交易的画面，不要混入动作训练集（在 CSV 里把 `is_risk_or_sensitive` 填 `true` 即可自动隔离）。
-
----
+Windows 上可双击 [start.cmd](../start.cmd)，按[工作台指南](WORKBENCH.md)在「数据处理」「模型评估」「模型训练」完成以下命令对应的操作。仍需在表格软件中逐帧审核，并单独准备 GPU 训练环境。
 
 ## 第 0 步：准备环境（Windows PowerShell）
 
@@ -29,16 +24,25 @@ py -3.11 -m venv .venv-train
 
 ---
 
-## 第 1 步：采集原始素材（你唯一需要手动做的事）
+## 玩家示范采集
 
-1. **选定一个小任务**：一款游戏、一个角色、固定键位（如 Ori 2 单人小场景，或合法离线素材）。
-2. **用非注入方式录屏或截图**：
-   - Windows 推荐用 **Display Capture / Window Capture（Windows Graphics Capture 后端）** 录成 `.mp4`，或直接截多张决策前 PNG/JPG。
-   - **不要用 OBS Game Capture**（属于图形接口注入式采集）。
-3. **按独立会话分段录制**（非常关键！）：
-   - 至少录 **3 个以上** 独立会话（推荐 **10–15 个独立 session**，每个 session 录 30–50 个不同决策点，总共凑齐约 **500 条**）。
-   - 覆盖多种情况：不同起点、有 2 个以上可行路线可挑、到达目标后停下（`wait`）、画面不明时等待、误落后恢复。
-   - 不要站桩不动连拍几十张重复画面。
+在 Windows 项目目录打开 `start.cmd`，点「玩家示范采集」→「开始采集」，确认后切回游戏。先关闭聊天、登录等敏感界面，确保游戏客户区在主屏且无遮挡。按 F12、回车、聊天键或切出窗口结束。工作台和命令行都只在显式启动该任务后采集。在 PowerShell 也可以运行以下命令。
+
+```powershell
+py.exe -3.13 -I -S -B -X utf8 -u scripts/maple_demonstration.py --record-gameplay --seconds 180 --goal "在当前地图练级" --key-preset data/keybindings/current.yaml
+```
+
+- `configs/dataset_500.yaml` 中的 `sources.record_input_events` 只控制示范采集。普通任务和观察不会自动录制玩家操作。录制练级动作、`games/maplestory_n/agent.yaml` 中列出的额外示范动作和五个鼠标按钮。额外动作不会增加 Agent 的输入权限。按键对应关系从所选预设加载，技能描述会结合知识包。每次换预设后重新采集。
+- 命令行添加 `--allow-admin-controls` 可启用工作台默认的按需授权。仅当指定游戏在前台且启动检查返回错误 5 时，系统才会请求本次管理员授权。确认后切回原游戏窗口。仅前台动作检测程序使用该权限，不注册后台键盘事件。此时日志中的 `input_source` 为 `foreground_controls`，预设 1 的主攻、其他技能、道具、界面快捷键、方向和鼠标按钮均使用同一动作表。聊天快捷键只标记结束。未支持的按键映射会在授权前明确报错。轮询可能漏掉极短按键。
+- 每次会话生成独立 ID，默认目录 `data/raw/work/`。在 `demo_*.events.jsonl` 中，首行包含预设、知识包哈希、映射、各动作次数 `counts` 和最大轮询间隔，随后每行是一条动作记录。鼠标按钮只记录从游戏客户区内开始的点击，`client_xy` 为相对于客户区左上角的按下位置。普通模式默认通过 Windows Raw Input 接收键盘按下和松开事件，时间换算成本机单调毫秒。工作台显示采集进度，不另开按键窗口。命令行可用 `--input-source poll` 对照旧版轮询，轮询可能漏掉极短按键。记录不能证明按键的硬件来源。启动时已经按住的动作从下次按下开始记录，结束时未松开的动作没有虚构的结束时间。
+- `images/` 保存动作前的 PNG，`frame_index.demo_*.episode_001.json` 保存原始时间和摘要。只配对前一次采样已经取得且距动作不超过 150 毫秒的画面。没有合适画面的操作仅留在事件记录。没有配对时不会生成空审核表。
+- `demo_*.csv` 的 `notes` 保留动作、键位、持续时间和重叠按键。独立完整的单次动作预填 `choice`，同一帧多次按下、按住其他动作时新增的动作或未确认松开的动作留空。候选是预设模板，需要逐帧核对实际可用性。按键时序仅供复盘，不进入视觉模型输入。采集后直接从第 3 步审核该 CSV。
+
+## 第 1 步：采集原始素材
+
+1. 按任务记录游戏、角色、地图、能力和键位预设。配置变化时，分别保存对应的会话记录。
+2. 录制系统屏幕或窗口视频，也可直接保存决策前的 PNG/JPG 截图。
+3. 按独立会话分段录制。当前工具需要至少三个独立来源组才能划分训练、验证和测试集。以平台移动为例，可覆盖不同起点、分岔选路、等待和误落恢复。
 4. **把原始素材放进本地 `data/raw/`（不进 Git）**：
    - 录像示例：`data/raw/videos/session_01.mp4`, `session_02.mp4`, ...
    - 截图文件夹示例：`data/raw/screenshots/session_01/*.png`
@@ -78,7 +82,7 @@ py -3.11 -m venv .venv-train
   --goal "到达目标平台并站稳" `
   --id-prefix s01_
 ```
-> 如果你不用坐标标定、走纯视觉通用动作模式，可以不传 `--scene-config`，工具会自动填入通用候选（`move_right / move_left / jump / wait / ask`）。
+> 如果你不用坐标标定、走纯视觉通用动作模式，可以不传 `--scene-config`，工具会自动填入通用候选（`move_right / move_left / jump / wait / request_review`）。
 
 ---
 
@@ -92,11 +96,11 @@ py -3.11 -m venv .venv-train
 4. 仅依据该时点画面与合法候选，在 `choice` 填写正确候选 ID，再把 `review_status` 改成 `approved`。不得用未来画面或执行结果反推标签。
 5. 模糊、重复或无法确认来源时间的帧保持 `pending` 或标记 `rejected`。
 
-按同样方式处理完所有 session 的 CSV（例如 `session_01.csv` ~ `session_12.csv`，合计约 500 条 `approved`）。
+处理完各会话的 CSV 后，按任务统计 `approved` 数量和覆盖情况。
 
 ---
 
-## 第 4 步：一键导入、校验、去重并冻结 400/50/50 数据集
+## 第 4 步：一键导入、校验、去重并冻结数据集
 
 1. **合并导入所有已审核 CSV → `skill_choice_v1` JSONL**：
 ```powershell
@@ -118,7 +122,7 @@ py -3.11 -m venv .venv-train
   --output data/curated/v1 `
   --seed 37
 ```
-成功后冻结目录包含样本、来源记录、划分、图像副本及 `manifest.json`（覆盖字节哈希和解码像素指纹）。单独保存 manifest 的 SHA-256，不依赖其自我声明。**测试集从此冻结，严禁用于调参。**
+成功后冻结目录包含样本、来源记录、划分、图像副本及 `manifest.json`（覆盖字节哈希和解码像素指纹）。在冻结时单独保存 manifest 的 SHA-256，评估前将该值赋给 `$RecordedManifestSha256`。用验证集调参，保留测试集做独立比较。
 
 ---
 
@@ -128,7 +132,6 @@ py -3.11 -m venv .venv-train
 ```powershell
 .\.venv\Scripts\python.exe -m game_agent_harness eval run-worker `
   --curated-dir data/curated/v1 `
-  --require-experiment-500 `
   --manifest-sha256 $RecordedManifestSha256 `
   --split validation `
   --model-label qwen35_2b_q4_baseline `
@@ -136,6 +139,8 @@ py -3.11 -m venv .venv-train
   --save-predictions reports/baseline_val_preds.jsonl `
   --output reports/baseline_val_v1.md
 ```
+如需复现 500 条示例，可额外传入 `--require-experiment-500`。该选项会校验总数、来源、各组数量和多候选覆盖，详见 [Windows 复现说明](WINDOWS_LOCAL_RUNBOOK.md#有授权素材后)。
+
 打开 `reports/baseline_val_v1.md` 查看合法率、正确数/总数、多候选子集与 P50/P95 延迟。如果正确候选根本不在候选表里或画面看不清，先修数据和画面，不要盲目开训。
 
 ---

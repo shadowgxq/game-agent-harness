@@ -13,7 +13,3 @@ capture:
   backend: offline_video
 input:
   backend: fake
-manager:
-  provider: fixture
-  model: null
-# Loader must reject live_input=true or a real input backend for this kind.

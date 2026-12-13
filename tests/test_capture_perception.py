@@ -58,7 +58,8 @@ def test_offline_frame_source_preserves_original_timestamp_on_duplicate(tmp_path
     assert src.next_frame() is None
 
 
-def test_windows_capture_source_rejects_non_win32_and_handles_mock_camera() -> None:
+@pytest.mark.parametrize("uncompressed", [False, True])
+def test_windows_capture_source_rejects_non_win32_and_handles_mock_camera(uncompressed) -> None:
     clock = FakeClock(start_mono_ms=500)
     if sys.platform != "win32":
         with pytest.raises(CaptureError, match="requires Windows"):
@@ -80,7 +81,7 @@ def test_windows_capture_source_rejects_non_win32_and_handles_mock_camera() -> N
             self.frames.put(None)
 
     camera = _MockCam()
-    with WindowsDesktopCaptureSource(clock, camera_factory=lambda: camera) as src:
+    with WindowsDesktopCaptureSource(clock, camera_factory=lambda: camera, uncompressed=uncompressed) as src:
         assert src.next_frame() is None
         bgr = np.full((3, 7, 3), (25, 75, 165), dtype=np.uint8)
         source_timestamp = time.perf_counter() - 0.04
@@ -221,4 +222,4 @@ def test_scene_yaml_loader_opencv_locator_and_generic_skills_fallback(tmp_path: 
     gen_perc = ScenePerception(generic_only)
     gen_obs = gen_perc.estimate_observation(fr, session_id="s_gen")
     gen_cands = gen_perc.build_candidates(gen_obs)
-    assert [c.id for c in gen_cands] == ["move_right", "move_left", "jump", "wait", "ask"]
+    assert [c.id for c in gen_cands] == ["move_right", "move_left", "jump", "wait", "request_review"]

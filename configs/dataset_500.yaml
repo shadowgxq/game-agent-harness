@@ -6,7 +6,8 @@ sources:
   allowed_kinds: [authorized_demonstration, lawful_offline_recording]
   gameplay_state_source: screen_pixels
   raw_root: data/raw
-  record_input_events: false
+  # Only the manually started player demonstration task records mapped gameplay actions.
+  record_input_events: true
   input_events_role: audit_only
 curation:
   target_samples: 500

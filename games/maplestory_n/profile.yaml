@@ -2,7 +2,7 @@
 # This package describes knowledge, not executable inputs or detector calibration.
 schema_version: game_knowledge_v1
 game_id: maplestory_n
-version: "0.1.0"
+version: "0.3.0"
 language: zh-CN
 
 character:
@@ -46,12 +46,12 @@ documents:
     path: CONTROLS.md
     roles: [manager]
     scene_id: null
-    source_ids: [controls]
+    source_ids: [controls, runes]
   - id: ui
     path: UI_GUIDE.md
     roles: [manager]
     scene_id: null
-    source_ids: [ui, skills]
+    source_ids: [ui, skills, runes]
   - id: character
     path: CHARACTER.md
     roles: [manager]
@@ -64,6 +64,10 @@ documents:
     source_ids: [controls, ui]
 
 sources:
+  - id: runes
+    title: Runes
+    url: https://docs.maplestoryn.io/msn-101/beginners-guide/monster-and-dungeon/runes
+    checked_on: "2026-12-12"
   - id: controls
     title: Controls and Key Settings
     url: https://docs.maplestoryn.io/msn-101/beginners-guide/get-started/controls-and-key-settings
@@ -78,11 +82,8 @@ sources:
     checked_on: "2026-12-12"
 
 worker_rules:
-  - 先确认画面中的角色、怪物、相对位置和状态，再比较当前候选；不把未知位置补成默认位置。
-  - 主动技能须有已解锁、已绑定和当前可用的依据；文档中的冷却时长不代表当前已冷却。
-  - 被动技能无需按键。键位可由用户改动，不能将示例按键当作真实绑定。
-  - 血蓝、攻击范围、平台可达性或未知界面不明确时，在本轮候选内选择等待或请求复查。
-  - 保持一张地图内的基础移动和攻击目标；不自行扩展到换图、任务、装备、Boss、交易或钱包操作。
+  - 练级时 Manager 给阶段目标，Qwen 看图自主规划连续 3–5 步，执行器按当前预设映射到键鼠。
+  - 技能说明描述功能。当前绑定、槽位和资源以本次观测为准。
 budgets:
   manager_chars: 12000
   worker_chars: 2600
