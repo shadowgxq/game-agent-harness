@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -1761,12 +1762,26 @@ def add_task_arguments(task):
     task.add_argument("--window-pid", type=int)
 
 
+def _read_control():
+    fd = sys.stdin.fileno()
+    if os.name == "nt" and stat.S_ISFIFO(os.fstat(fd).st_mode):
+        import _winapi
+        import msvcrt
+
+        # A pending synchronous read on the workbench pipe blocks Windows
+        # multiprocessing startup. Only read when our single reader has data.
+        handle = msvcrt.get_osfhandle(fd)
+        while not _winapi.PeekNamedPipe(handle, 0)[0]:
+            time.sleep(0.02)
+    return os.read(fd, 64).strip()
+
+
 def controls(enabled, cancelled=None):
     requests = []
 
     def listen():
         try:
-            raw = os.read(sys.stdin.fileno(), 64).strip()
+            raw = _read_control()
         except OSError:
             raw = b""
         requests.append("pause" if raw == b"pause" else "stop")
@@ -1919,6 +1934,8 @@ def run_task(args, *, model_owner=None):
         target = task_foreground(args, command)
         profile = Profile(args, target)
         if cfg.live_input:
+            if args.control_stdin:
+                print(json.dumps({"kind": "input_preflight"}), flush=True)
             preflight_input()
         if args.control_stdin:
             print(json.dumps({"kind": "loading_model"}), flush=True)

@@ -308,6 +308,81 @@ def test_pause_transport():
     assert job.events.get(timeout=10) == 0
 
 
+@pytest.mark.parametrize("action", ["f12", "close", "unconfirmed"])
+def test_workbench_stops_live_host_even_outside_game_loop(desktop, monkeypatch, action):
+    monkeypatch.setattr("game_agent_harness.workbench._f12_down", lambda: action == "f12")
+    monkeypatch.setattr("game_agent_harness.workbench.messagebox.showinfo",
+                        lambda *a, **kw: pytest.fail("must send stop instead of blocking on a dialog"))
+    closed = []
+    close = desktop.observation.close
+
+    def close_window():
+        closed.append(True)
+        close()
+
+    monkeypatch.setattr(desktop.observation, "close", close_window)
+    desktop.root.after_cancel(desktop.timer)
+    job = desktop.job = Job([sys.executable, "-c", "assert input() == 'stop'", "--control-stdin", "--live-input"],
+                            "synthetic")
+    try:
+        if action == "f12":
+            desktop.poll()
+            desktop.root.after_cancel(desktop.timer)
+        else:
+            desktop.close()
+            desktop.close()
+        assert job.stopping and not closed
+        assert job.process.wait(timeout=5) == 0
+        if action == "unconfirmed":
+            job.outcome = {"reason": "release_unconfirmed", "released": False}
+        deadline = time.monotonic() + 5
+        while desktop.job and time.monotonic() < deadline:
+            desktop.poll()
+            if desktop.job:
+                desktop.root.after_cancel(desktop.timer)
+                time.sleep(.01)
+        assert desktop.job is None
+        assert bool(closed) == desktop.closing == (action == "close")
+    finally:
+        if job.process.poll() is None:
+            job.process.stdin.close()
+            job.process.wait(timeout=5)
+
+
+@pytest.mark.parametrize("command", ["pause", "stop", "eof"])
+def test_idle_control_pipe_allows_worker_startup(command):
+    # Match the workbench's redirected stdin and CREATE_NO_WINDOW. A blocking
+    # reader used to stall Windows spawn until the UI sent a stop command.
+    code = """
+import multiprocessing, os, threading, time
+from game_agent_harness.maple_task import controls
+
+cancelled = threading.Event()
+request = controls(True, cancelled)
+time.sleep(0.1)
+worker = multiprocessing.get_context("spawn").Process(target=os.getpid)
+worker.start()
+worker.join(5)
+assert worker.exitcode == 0 and request() is None
+print("ready", flush=True)
+assert cancelled.wait(5)
+print(request(), flush=True)
+"""
+    job = Job([sys.executable, "-B", "-c", code, "--control-stdin"], "test")
+    try:
+        assert job.events.get(timeout=12) == "ready\n"
+        if command == "eof":
+            job.process.stdin.close()
+        else:
+            job.stop(pause=command == "pause")
+        assert job.events.get(timeout=8) == ("pause\n" if command == "pause" else "stop\n")
+        assert job.events.get(timeout=8) == 0
+    finally:
+        if job.process.poll() is None:
+            job.process.stdin.close()
+            job.process.wait(timeout=10)
+
+
 def test_resume_requires_confirmed_release_and_new_input_consent(desktop, monkeypatch):
     desktop.home.fill("移动")
     desktop.home.scope.set("navigation")

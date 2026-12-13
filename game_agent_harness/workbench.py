@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -67,6 +68,10 @@ PRESETS = {
 
 def cloud_roles():
     return role_settings(load_runtime_config(ROOT / "configs/ori2.yaml").manager, ROOT / ".env")
+
+
+def _f12_down():
+    return sys.platform == "win32" and bool(ctypes.windll.user32.GetAsyncKeyState(0x7B) & 0x8000)
 
 
 def label(parent, text, size=10, color=TEXT, bold=False, **kwargs):
@@ -376,6 +381,7 @@ class Workbench:
         self.observation.on_target = self.target_changed
         self.observation.on_preview = self.home.show_preview
         self.root.bind("<Control-Return>", self.shortcut)
+        self.root.bind("<F12>", self.stop_live_task)
         self.select("脚本运行")
         self.go_home()
         self.recapture()
@@ -996,11 +1002,21 @@ class Workbench:
             self.job.stop()
             self.refresh()
 
+    def stop_live_task(self, event=None):
+        job = self.job
+        if job and job.live_input and job.agent and not job.stopping:
+            self.write("已收到 F12，正在请求任务停止并释放键鼠。\n", "muted")
+            self.stop()
+
     def finish(self, code):
         job, self.job = self.job, None
         self.demo_controls.finish()
         result = "已停止" if job.stopping else "已完成" if code == 0 else "失败"
-        if job.agent and self.remember_outcome(job, code):
+        if job.live_input and job.outcome and job.outcome.get("released") is False:
+            self.closing = False
+            result = "未确认键鼠释放"
+            self.write("任务已退出，未确认键鼠释放。请检查按键状态后再关闭工作台。\n", "error")
+        elif job.agent and self.remember_outcome(job, code):
             result = "已暂停"
         elif job.agent and job.outcome and job.outcome.get("reason") in TASK_STOPS:
             result, detail = TASK_STOPS[job.outcome["reason"]]
@@ -1031,6 +1047,11 @@ class Workbench:
 
     def poll(self):
         job = self.job
+        # The host may be waiting for worker startup or model loading, outside
+        # its normal foreground/F12 checks. Keep the workbench stop path live.
+        watch_f12 = job and job.live_input and job.agent and not job.stopping
+        if watch_f12 and _f12_down():
+            self.stop_live_task()
         if not self.observation.pending and self.last_model_url != self.model_url():
             self.refresh()
             self.update_preview()
@@ -1073,11 +1094,13 @@ class Workbench:
                         if kind in ("plan", "help", "replan", "task", "end"):
                             job.can_pause = kind == "plan" or (kind == "task" and record.get("resumed"))
                             self.refresh()
-                        job.phase = {"loading_model": "加载 Qwen", "waiting_focus": "等待游戏前台",
+                        job.phase = {"input_preflight": "键鼠自检", "loading_model": "加载 Qwen",
+                                     "waiting_focus": "等待游戏前台",
                                      "task": "核对场景", "plan": "执行计划", "help": "Manager 决策中",
                                      "replan": "Manager 重新规划",
                                      "end": "收尾中"}.get(kind, job.phase)
-                        label = {"loading_model":"已确认游戏前台，正在加载本机 Qwen", "waiting_focus":"请手动切回所选游戏窗口",
+                        label = {"input_preflight":"已确认游戏前台，正在检查键鼠子进程",
+                                 "loading_model":"正在加载本机 Qwen", "waiting_focus":"请手动切回所选游戏窗口",
                                  "task":"任务开始", "observation":"只观察 · 画面结果", "dispatch":"接手模型", "gap":"知识缺口", "help":"提交 Manager 决策", "plan":"计划修订",
                                  "replan":"Manager 重新规划",
                                  "research":"后台检索", "summary":"任务总结", "end":"输入已停止",
@@ -1112,15 +1135,19 @@ class Workbench:
             self.demo_controls.close()
             self.observation.close()
             return
-        self.timer = self.root.after(80, self.poll)
+        self.timer = self.root.after(20 if watch_f12 else 80, self.poll)
 
     def close(self):
+        if self.closing:
+            return
         if self.job:
-            if self.job.live_input:
+            if self.job.live_input and not self.job.agent:
                 messagebox.showinfo("任务运行中", "请按 F12 停止，待键鼠释放后关闭工作台。", parent=self.root)
                 return
-            if not messagebox.askokcancel("退出工作台", "停止当前任务并退出？未完成的输出可能不完整。",
-                                         default="cancel", parent=self.root):
+            if self.job.live_input:
+                self.write("正在停止任务，等待键鼠释放和任务退出后关闭工作台。\n", "muted")
+            elif not messagebox.askokcancel("退出工作台", "停止当前任务并退出？未完成的输出可能不完整。",
+                                           default="cancel", parent=self.root):
                 return
             self.closing = True
             self.stop()
