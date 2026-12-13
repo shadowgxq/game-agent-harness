@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import json
 import math
 from pathlib import Path
 import re
@@ -16,7 +15,7 @@ import shutil
 import subprocess
 from typing import Any, Mapping, Optional, Sequence
 
-from game_agent_harness.contracts import CandidateOption, LabelSource, ReviewStatus, SkillChoiceSample
+from game_agent_harness.contracts import CandidateOption, ReviewStatus, SkillChoiceSample
 from game_agent_harness.dataset import (
     DatasetValidationError,
     _json_text,
@@ -311,6 +310,42 @@ def extract_frames_from_video(
     }
     _write_index(output_dir, archive, payload)
     return payload
+
+
+class DecisionRecorder:
+    """Opt-in local review of pre-input snapshots. Choices are left for a human."""
+
+    def __init__(self, root: Path, session_id: str, task: str):
+        self.directory = root / _safe_component(session_id, "session_id")
+        self.directory.mkdir(parents=True, exist_ok=False)
+        self.session_id = session_id
+        self.group = "task:" + task
+        self.csv = self.directory / "pending.csv"
+        with self.csv.open("x", encoding="utf-8-sig", newline="") as stream:
+            csv.DictWriter(stream, fieldnames=ANNOTATION_CSV_COLUMNS).writeheader()
+
+    def append(self, image, captured_ms, snapshot, inputs):
+        if snapshot.session_id != self.session_id or captured_ms > snapshot.created_mono_ms:
+            raise DatasetValidationError("Decision provenance mismatch")
+        key = _safe_component(snapshot.candidate_set_id, "candidate_set_id")
+        path = self.directory / (key + ".jpg")
+        with path.open("xb") as stream:
+            stream.write(image)
+        digest = hashlib.sha256(image).hexdigest()
+        row = dict(
+            id="decision_" + key, session_id=self.session_id, episode_id="window",
+            frame_ref=path.name, captured_mono_ms=captured_ms, decision_mono_ms=snapshot.created_mono_ms,
+            timestamp_basis="source_monotonic", source_kind="image_folder", source_file=path.name,
+            source_group_id=self.group, source_sha256=digest, frame_sha256=digest,
+            goal=inputs["goal"], candidate_set_id=key, scene_id=inputs["scene_id"],
+            candidates_json=_json_text([o.to_dict() for o in snapshot.options]),
+            candidate_source="runtime_snapshot", candidate_review_status="pending",
+            label_source="human_review", review_status="pending",
+            unknown_fields_json=_json_text(inputs["unknown_fields"]),
+            visible_state_json=_json_text(inputs["visible_state"]),
+        )
+        with self.csv.open("a", encoding="utf-8", newline="") as stream:
+            csv.DictWriter(stream, fieldnames=ANNOTATION_CSV_COLUMNS).writerow(row)
 
 
 def generate_annotation_csv(

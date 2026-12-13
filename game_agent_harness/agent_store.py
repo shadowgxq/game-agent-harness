@@ -53,6 +53,11 @@ class AgentStore:
           CREATE TABLE IF NOT EXISTS bindings(
             identity TEXT, action TEXT, slot TEXT, frame TEXT, task TEXT, stamp REAL,
             PRIMARY KEY(identity,action));
+          CREATE TABLE IF NOT EXISTS combat_windows(
+            scope TEXT PRIMARY KEY, rate INTEGER, density TEXT, finish INTEGER);
+          CREATE TABLE IF NOT EXISTS combat_samples(
+            scope TEXT, drops INTEGER, elapsed INTEGER);
+          CREATE INDEX IF NOT EXISTS combat_history ON combat_samples(scope);
           CREATE TABLE IF NOT EXISTS strategies(
             task TEXT PRIMARY KEY, scope TEXT, strategy TEXT, assessment TEXT, evidence TEXT);
           CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(
@@ -290,8 +295,11 @@ class AgentStore:
         sql = "SELECT id,kind,data FROM events WHERE task=? AND id>?"
         params = [task, cursor]
         if kind is not None:
-            sql += " AND kind=?"
-            params.append(kind)
+            kinds = (kind,) if isinstance(kind, str) else tuple(kind)
+            if not kinds:
+                return []
+            sql += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+            params.extend(kinds)
         rows = self.db.execute(sql + " ORDER BY id", params)
         return [dict(id=i, kind=k, **json.loads(d)) for i, k, d in rows]
 
@@ -325,6 +333,28 @@ class AgentStore:
             self.db.execute(
                 "UPDATE tasks SET summary=? WHERE id=? AND owner=? AND status='closed'",
                 (encode(summary), task, self.owner),
+            )
+
+    def combat_window(self, scope):
+        return self.db.execute(
+            "SELECT rate,density,finish FROM combat_windows WHERE scope=?", (scope,)
+        ).fetchone()
+
+    def combat_samples(self, scope):
+        rows = self.db.execute(
+            "SELECT drops,elapsed FROM combat_samples WHERE scope=? ORDER BY rowid DESC LIMIT 24", (scope,)
+        ).fetchall()
+        return list(reversed(rows))
+
+    def save_combat_samples(self, scope, samples, window=None):
+        with self.db:
+            if window:
+                self.db.execute("INSERT OR REPLACE INTO combat_windows VALUES(?,?,?,?)", (scope, *window))
+            self.db.executemany("INSERT INTO combat_samples VALUES(?,?,?)",
+                                ((scope, drops, elapsed) for drops, elapsed in samples))
+            self.db.execute(
+                "DELETE FROM combat_samples WHERE scope=? AND rowid NOT IN "
+                "(SELECT rowid FROM combat_samples WHERE scope=? ORDER BY rowid DESC LIMIT 24)", (scope, scope)
             )
 
     def remember(self, task, scope, summary):

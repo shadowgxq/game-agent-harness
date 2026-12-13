@@ -232,3 +232,49 @@ def test_prepared_foreground_wait_never_reactivates_or_retargets(monkeypatch):
     with pytest.raises(ValueError, match="window_changed"):
         maple_task.task_foreground(args, lambda: None, prepared=GAME)
     assert not requests
+
+
+@pytest.mark.parametrize("auto_focus", [True, False])
+def test_resident_reacquires_once_and_requires_stable_foreground(monkeypatch, auto_focus):
+    now = [0.0]
+    calls = []
+    monkeypatch.setattr(maple_task.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(maple_task.time, "sleep", lambda delta: now.__setitem__(0, now[0] + delta))
+    monkeypatch.setattr(maple_task, "request_maple_foreground", calls.append)
+    monkeypatch.setattr(maple_task, "list_visible_windows", lambda: [GAME])
+
+    def check(target, *, gameplay_only):
+        assert target == GAME and gameplay_only
+        assert now[0] < 4
+        if now[0] < 1.5 or 1.8 <= now[0] < 2:
+            return "focus_lost"
+
+    monkeypatch.setattr(maple_task, "check_window", check)
+    assert maple_task.wait_for_game_return(GAME, lambda: None, auto_focus=auto_focus) is None
+    assert now[0] >= 2.5
+    assert calls == ([GAME] if auto_focus else [])
+
+
+@pytest.mark.parametrize("reason", ["manual_takeover", "window_changed", "stop", "pause"])
+def test_resident_honors_exit_without_requesting_focus(monkeypatch, reason):
+    monkeypatch.setattr(maple_task, "request_maple_foreground", lambda _: pytest.fail("unexpected request"))
+    monkeypatch.setattr(maple_task, "check_window", lambda *a, **kw: reason)
+    command = reason if reason in ("stop", "pause") else None
+    assert maple_task.wait_for_game_return(GAME, lambda: command, auto_focus=True) == reason
+
+
+@pytest.mark.parametrize("reason", sorted(maple_task.RESIDENT_RECHECK))
+def test_resident_needs_verified_release_before_rechecking(reason):
+    report = {"reason": reason, "released": True}
+    assert maple_task.resident_action(report) == "recheck"
+    assert maple_task.resident_action(dict(report, released=False)) == "hold"
+
+
+def test_resident_preserves_hard_stop_without_rearming(monkeypatch):
+    assert maple_task.resident_action({"reason": "manual_takeover", "released": True}) == "end"
+    for reason in ("map_changed", "window_changed", "release_unconfirmed", "worker_stop"):
+        assert maple_task.resident_action({"reason": reason, "released": True}) == "hold"
+    faults = iter(["window_changed", None, "manual_takeover"])
+    monkeypatch.setattr(maple_task, "check_window", lambda *a, **kw: next(faults))
+    monkeypatch.setattr(maple_task.time, "sleep", lambda _: None)
+    assert maple_task.hold_for_operator(GAME, lambda: None, "map_changed") == "manual_takeover"

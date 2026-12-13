@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .agent_store import encode, terms
 
-HUD_FIELDS = ("hp", "mp", "level_estimate", "exp_bar", "tracker")
+HUD_FIELDS = ("hp", "mp", "level_estimate", "exp_total", "exp_bp", "tracker")
 
 
 def hud(state, fields=HUD_FIELDS):
@@ -17,6 +17,10 @@ def observation(state):
     for key in ("visible_slots", "signals", "available_actions"):
         if key in state:
             result[key] = list(state[key])
+    if state.get("minimap_xy"):
+        result["minimap_xy"] = list(state["minimap_xy"])
+    if "visual" in state:
+        result["visual"] = dict(state["visual"])
     if "inspection" in state:
         inspection = state["inspection"]
         result["inspection"] = {k: inspection[k] for k in ("question", "answer") if k in inspection}
@@ -39,10 +43,21 @@ def evidence(event):
         result["duration_ms"] = event["duration_ms"]
     if diff := changes(event):
         result["changes"] = diff
+    if event.get("stop_reason") in ("target_lost", "position_changed", "slot_changed"):
+        result["stop_reason"] = event["stop_reason"]
+    if event.get("unverified_reason"):
+        result["unverified_reason"] = event["unverified_reason"]
+    if initial := event["before"].get("visual"):
+        fields = ("target", "layer", "tag_layer", "distance", "path", "footing", "risk")
+        result["before_visual"] = {k: initial[k] for k in fields if k in initial}
+    if "visual" in event["after"]:
+        result["visual"] = event["after"]["visual"]
+    if event.get("exp_gain") is not None:
+        result["exp_gain"] = event["exp_gain"]
     if event.get("motion"):
         result["motion"] = {
             k: v for k, v in event["motion"].items()
-            if k in ("terrain_dx", "minimap_dx", "source", "distance_px", "stop_reason")
+            if k in ("terrain_dx", "minimap_dx", "minimap_dy", "rise", "source", "distance_px", "stop_reason")
         }
     return result
 
@@ -56,12 +71,33 @@ def outcome(event, fields=HUD_FIELDS):
     return (event.get("effect", "unknown"), event["confirmed"], tuple(sorted(trends.items())))
 
 
+# Older local reports predate the explicit before_input stage. Manager proposal
+# rejections share the event kind and must never be counted as player decisions.
+_LEGACY_INPUT_DISCARDS = frozenset((
+    "changed_before_input", "target_changed", "stale_before_input", "expired_choice",
+    "player_changed", "action_unavailable", "outside_minimap", "hud_changed", "no_available_actions",
+))
+
+
 def aggregate(rows):
     stats, examples = {}, {}
+    discards, ages, rejected_actions = {}, [], {}
     transitions = {}
     prior_action = None
     first = last = None
     for event in rows:
+        if event["kind"] == "discard":
+            cause = event.get("cause")
+            if event.get("stage") != "before_input" and (
+                "stage" in event or "role" in event or not (event.get("choice_id") or cause in _LEGACY_INPUT_DISCARDS)
+            ):
+                continue
+            discards[cause] = discards.get(cause, 0) + 1
+            if action := event.get("action"):
+                rejected_actions[action] = rejected_actions.get(action, 0) + 1
+            if "decision_age_ms" in event:
+                ages.append(event["decision_age_ms"])
+            continue
         if event["kind"] != "feedback":
             continue
         if first is None:
@@ -77,16 +113,29 @@ def aggregate(rows):
         counts["attempts"] += 1
         counts["accepted"] += int(event["accepted"])
         counts["confirmed" if event["confirmed"] else "unknown"] += 1
+        if event["accepted"] and not event["confirmed"] and event.get("unverified_reason"):
+            reasons = counts.setdefault("unverified", {})
+            reason = event["unverified_reason"]
+            reasons[reason] = reasons.get(reason, 0) + 1
         if name == "wait" and event["before"] == event["after"]:
             continue
         item = evidence(event)
-        examples[name, outcome(event)] = item
+        examples[name, outcome(event), item.get("unverified_reason"), item.get("stop_reason"),
+                 encode(item.get("visual", {}))] = item
     result = dict(actions=stats, evidence=list(examples.values()), uncertain_attribution=True)
+    if discards:
+        rejected = dict(count=sum(discards.values()), causes=discards, actions=rejected_actions)
+        if ages:
+            rejected["decision_age_ms"] = dict(samples=len(ages), mean=round(sum(ages) / len(ages)), maximum=max(ages))
+        result["discarded"] = rejected
     if transitions:
         result["transitions"] = [[a, b, n] for (a, b), n in transitions.items()]
     if first is not None:
         result["first"] = hud(first)
         result["last"] = hud(last)
+        for key in ("visual", "minimap_xy"):
+            if key in last:
+                result["last"][key] = last[key]
     return result
 
 

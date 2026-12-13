@@ -25,7 +25,10 @@ import sys
 import time
 from enum import Enum
 from pathlib import Path
+from random import Random
 from typing import Iterable, Union
+
+from game_agent_harness.button_timing import sample_hold_ms
 
 __version__ = "1.0.0"
 
@@ -348,7 +351,8 @@ class Keyboard:
             kb.tap("w")
     """
 
-    def __init__(self, device_index: int = 0, press_delay_s: float = 0.04):
+    def __init__(self, device_index: int = 0, press_delay_s: float = 0.04, *, timing_rng=None):
+        self._timing_rng = Random() if timing_rng is None else timing_rng
         self._dll = _load_dll()
         _bind(self._dll)
         self._ctx = self._dll.interception_create_context()
@@ -418,30 +422,36 @@ class Keyboard:
         self._held.discard((code, e0))
 
     def tap(self, key: KeySpec, hold_s: float | None = None) -> None:
-        """Press then release ``key`` (default hold = ``press_delay_s``)."""
-        delay = self.press_delay_s if hold_s is None else hold_s
-        self.down(key)
-        time.sleep(delay)
-        self.up(key)
+        """Tap around the requested duration (default center = press_delay_s)."""
+        self.hold(key, self.press_delay_s if hold_s is None else hold_s)
 
     def hold(self, key: KeySpec, duration_s: float) -> None:
-        """Hold ``key`` for ``duration_s`` seconds, then release."""
+        """Sample once here. Raw down/up pairs are already timed by their caller."""
+        delay = sample_hold_ms(self._timing_rng, duration_s * 1000)
         self.down(key)
-        time.sleep(duration_s)
-        self.up(key)
+        try:
+            time.sleep(delay / 1000)
+        finally:
+            self.up(key)
 
     def chord(self, *keys: KeySpec, hold_s: float | None = None) -> None:
         """Press keys in order, then release in reverse (e.g. Ctrl+C)."""
         if not keys:
             return
         delay = self.press_delay_s if hold_s is None else hold_s
-        for k in keys:
-            self.down(k)
-            time.sleep(0.01)
-        time.sleep(delay)
-        for k in reversed(keys):
-            self.up(k)
-            time.sleep(0.01)
+        # Each outer key adds its own lead, keeping the whole inner chord covered.
+        leads = [sample_hold_ms(self._timing_rng, 10, jitter_ms=9) for _ in keys[:-1]]
+        pulse = sample_hold_ms(self._timing_rng, delay * 1000)
+        pressed = []
+        try:
+            for k, lead in zip(keys, [*leads, 10 + pulse]):
+                self.down(k)
+                pressed.append(k)
+                time.sleep(lead / 1000)
+        finally:
+            for k in reversed(pressed):
+                self.up(k)
+                time.sleep(0.01)
 
     def sequence(self, keys: Iterable[KeySpec], gap_s: float = 0.05) -> None:
         """Tap each key in order with ``gap_s`` between taps."""

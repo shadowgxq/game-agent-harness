@@ -56,8 +56,13 @@ def test_paths_numbers_and_flags(tmp_path):
         assert "--live-input" in live and "--preflight" not in live
     maple = tasks.TASKS["maple"]
     argv = tasks.build_command(maple, {}, validate=False)
-    assert {"--scope=training", "--instruction=在当前地图练级", "--live-input", "--cloud", "--web",
+    assert {"--scope=training", "--instruction=在当前地图练级", "--live-input", "--cloud",
             "--resume", "--pause-on-limit"} <= set(argv)
+    assert "--stay-resident" in argv
+    for options in ({"scope": "observation"}, {"scope": "navigation"}, {"live-input": ""}, {"stay-resident": ""}):
+        assert "--stay-resident" not in tasks.build_command(maple, options, validate=False)
+    assert "--web" not in argv
+    assert "--web" in tasks.build_command(maple, {"web": "1"}, validate=False)
     assert "--live-input" not in tasks.build_command(maple, {"scope": "observation"}, validate=False)
     with pytest.raises(ValueError, match="云端规划"):
         tasks.build_command(maple, {"cloud": "", "web": "1"})
@@ -209,10 +214,10 @@ def test_home_starts_training_with_all_options(desktop, monkeypatch, tmp_path):
     add_task_arguments(parser)
     args = parser.parse_args(argv[argv.index("scripts/maple_host.py") + 1:])
     assert args.instruction == "在当前地图练级" and args.scope == "training"
-    assert args.live_input and args.cloud and args.web and args.resume and args.pause_on_limit
+    assert args.live_input and args.cloud and not args.web and args.resume and args.pause_on_limit
     assert args.character == "hero" and args.key_preset == preset
     assert args.window_hwnd == 30 and args.window_pid == 41
-    assert args.control_stdin and args.seconds == 60 and args.focus_timeout == 30
+    assert args.control_stdin and args.seconds == 0 and args.focus_timeout == 30
 
 
 def test_home_selects_scope_and_requires_confirmation(desktop, monkeypatch, tmp_path):
@@ -240,7 +245,8 @@ def test_home_selects_scope_and_requires_confirmation(desktop, monkeypatch, tmp_
     assert confirmations[-1] == "冒险岛 N 任务"
     desktop.go_home()
     desktop.home.configure_task()
-    assert {"--resume", "--pause-on-limit", "--live-input", "--web", "--cloud"} <= set(desktop.command(False))
+    assert {"--resume", "--pause-on-limit", "--live-input", "--cloud"} <= set(desktop.command(False))
+    assert "--web" not in desktop.command(False)
 
 
 def test_shared_window_refresh_and_no_stale_capture(desktop, monkeypatch):
@@ -416,7 +422,7 @@ def test_preview_to_task_uses_selected_window(desktop, monkeypatch, tmp_path, re
     assert len(sent) == 1
     assert {"--window-hwnd=30", "--window-pid=41", "--instruction=在当前地图练级", "--scope=training"} <= set(sent[0])
     permissions = {"--live-input", "--cloud", "--web"}
-    assert permissions & set(sent[0]) == (set() if read_only else permissions)
+    assert permissions & set(sent[0]) == (set() if read_only else permissions - {"--web"})
 
 
 def test_switches_follow_defaults_scope_and_reset(desktop):
@@ -426,9 +432,10 @@ def test_switches_follow_defaults_scope_and_reset(desktop):
     desktop.show(tasks.TASKS["maple"])
     box = desktop.form.body.winfo_children()[0]
     switches = [w for w in box.winfo_children() if isinstance(w, Switch)]
-    assert len(switches) == 5
+    assert len(switches) == 6
     assert "--scope=training" in desktop.command(False)
-    flags = ("resume", "pause-on-limit", "live-input", "web", "cloud")
+    flags = ("resume", "pause-on-limit", "stay-resident", "live-input", "cloud")
+    assert "--web" not in desktop.command(False)
     for name in flags:
         variable = desktop.variables["maple", name]
         switch = next(w for w in switches if w.variable is variable)
@@ -443,6 +450,7 @@ def test_switches_follow_defaults_scope_and_reset(desktop):
     desktop.variables["maple", "scope"].set("observation")
     desktop.reset()
     assert all(desktop.values()[name] == "1" for name in flags)
+    assert not desktop.values()["web"]
     assert {"--scope=training", "--live-input"} <= set(desktop.command(False))
 
 

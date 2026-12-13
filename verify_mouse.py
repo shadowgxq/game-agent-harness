@@ -12,22 +12,18 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from simulate_mouse import (  # noqa: E402
-    Mouse,
     SimulateMouseError,
     __version__,
     create,
     is_ready,
 )
 
+RESULT_PATH = ROOT / "MOUSE_VERIFY_RESULT.txt"
 user32 = ctypes.windll.user32
 
 
-class POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-
 def cursor_pos() -> tuple[int, int]:
-    pt = POINT()
+    pt = wintypes.POINT()
     if not user32.GetCursorPos(ctypes.byref(pt)):
         raise OSError("GetCursorPos failed")
     return int(pt.x), int(pt.y)
@@ -36,6 +32,9 @@ def cursor_pos() -> tuple[int, int]:
 def main() -> int:
     report: list[str] = []
     ok = True
+
+    def write_result(status: str) -> None:
+        RESULT_PATH.write_text("\n".join([*report, status]) + "\n", encoding="utf-8")
 
     def check(name: str, cond: bool, detail: str = "") -> None:
         nonlocal ok
@@ -54,10 +53,7 @@ def main() -> int:
     check("is_ready()", ready)
 
     if not ready:
-        Path(ROOT / "MOUSE_VERIFY_RESULT.txt").write_text(
-            "\n".join(report) + "\nSTATUS=FAILED_NOT_READY\n",
-            encoding="utf-8",
-        )
+        write_result("STATUS=FAILED_NOT_READY")
         return 1
 
     # 2) open session
@@ -66,10 +62,7 @@ def main() -> int:
         check("create()", True, f"device={m.device}")
     except SimulateMouseError as exc:
         check("create()", False, str(exc))
-        Path(ROOT / "MOUSE_VERIFY_RESULT.txt").write_text(
-            "\n".join(report) + "\nSTATUS=FAILED_CREATE\n",
-            encoding="utf-8",
-        )
+        write_result("STATUS=FAILED_CREATE")
         return 1
 
     try:
@@ -135,11 +128,9 @@ def main() -> int:
         check("close()", True)
 
     status = "STATUS=OK" if ok else "STATUS=FAILED"
-    report.append(status)
-    out = ROOT / "MOUSE_VERIFY_RESULT.txt"
-    out.write_text("\n".join(report) + "\n", encoding="utf-8")
+    write_result(status)
     print(status)
-    print(f"wrote {out}")
+    print(f"wrote {RESULT_PATH}")
     return 0 if ok else 1
 
 

@@ -9,6 +9,9 @@ import itertools
 import json
 import os
 import re
+import shutil
+import tempfile
+import sys
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +20,12 @@ from statistics import median
 
 import cv2
 import numpy as np
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from game_agent_harness.maple_experience import read_experience
+from game_agent_harness.maple_markers import minimap_marker
 
 DIRECTIONS = {"move_left": "left", "move_right": "right", "platform_down": "down"}
 ARROWS = {"left": "向左", "right": "向右", "down": "向下", "free": "无方向", "mixed": "多方向"}
@@ -78,18 +87,13 @@ def features(im):
     """This recording uses the compact, titleless minimap at 1024x768."""
     if im is None or im.shape != (768, 1024, 3):
         raise ValueError("需要 1024×768 冒险岛 N 客户区画面")
-    mask = cv2.inRange(im[31:119, 19:192], (28, 216, 248), (77, 242, 255))
-    stats = cv2.connectedComponentsWithStats(mask)[2][1:]
-    pts = [(int(x) + 22, int(y) + 34) for x, y, w, h, a in stats if (w, h, a) == (6, 6, 24)]
+    xy = minimap_marker(im[31:119, 19:192], left=19, top=31)
     # Top edge of the mana bar avoids the numerical overlay.
     line = im[733, 441:608].astype(int)
     mp = int(np.count_nonzero(line[:, 0] - line[:, 2] > 70))
-    bar = im[760:]
-    yellow = ((bar[:, :, 1] > 160) & (bar[:, :, 2] > 140) & (bar[:, :, 0] < 90)).sum(0) >= 4
-    end = np.flatnonzero(yellow[1:] & yellow[:-1])
-    exp = int(end[-1] + 2) if end.size else None
+    exp, _ = read_experience(im[760:]) or (None, None)
     valid = np.mean(np.abs(im[732, 445:604].astype(int) - [80, 73, 75]) < 12) > 0.95
-    return {"xy": pts[0] if len(pts) == 1 else None, "mp": mp if valid else None, "exp": exp}
+    return {"xy": xy, "mp": mp if valid else None, "exp": exp}
 
 
 def signature(im):
@@ -277,7 +281,7 @@ def evidence(items):
         return {
             "observed": len(values),
             "matching": sum(predicate(v) for v in values),
-            "median_px": median(values) if values else None,
+            ("median_exp" if field == "exp_delta" else "median_px"): median(values) if values else None,
         }
 
     return {
@@ -288,7 +292,7 @@ def evidence(items):
         "down": measure("dy", lambda v: v >= 2),
         "up": measure("dy", lambda v: v <= -2),
         "mp_decrease": measure("mp_delta", lambda v: v <= -2),
-        "exp_increase": measure("exp_delta", lambda v: v >= 3),
+        "exp_increase": measure("exp_delta", lambda v: v > 0),
     }
 
 
@@ -336,6 +340,126 @@ def write_csv(path, items):
         writer = csv.DictWriter(f, fieldnames=list(items[0]))
         writer.writeheader()
         writer.writerows(items)
+
+
+def write_review(dest, root, summary, timeline):
+    rel = Path(os.path.relpath(root, dest)).as_posix() + "/"
+    template = Path(__file__).with_name("maple_demo_review.html").read_text(encoding="utf8")
+    payload = json.dumps({"root": rel, "summary": summary, "rows": timeline}, ensure_ascii=False).replace(
+        "<", r"\u003c"
+    )
+    (dest / "index.html").write_text(template.replace("/*DATA*/", payload), encoding="utf8")
+
+
+def keyboard_window(row, events, start, end):
+    """Keep the whole chord and intervening keys separate from the input frame."""
+    first, last = row["first"] - 1, row["last"]
+    group = events[first:last]
+    source = row["source"]
+    if (len(group) != row["repeats"] or group[0]["frame_ref"] != row["before"]
+            or group[0]["down_ms"] != int(source["decision_mono_ms"])):
+        return None
+    bindings = {c["id"]: c["args"].get("key") for c in json.loads(source["candidates_json"])}
+    if any(e["action"] != row["action"] or e["up_ms"] is None
+           or not start <= e["down_ms"] < e["up_ms"] <= end for e in group):
+        return None
+    held = {e["action"] for e in events[:first] if (e["up_ms"] or end + 1) > group[0]["down_ms"]}
+    if held != set(group[0]["held"]):
+        return None
+    keys, context = [], []
+    for i, e in enumerate(events):
+        if e["down_ms"] > end or (e["up_ms"] is not None and e["up_ms"] <= start):
+            continue
+        if (not e.get("key") or e["key"].startswith("mouse_") or e["key"] != bindings.get(e["action"])
+                or e["up_ms"] is None or e["up_ms"] <= e["down_ms"]
+                or e["duration_ms"] != e["up_ms"] - e["down_ms"]):
+            return None
+        target = keys if first <= i < last else context
+        target.append({k: e[k] for k in ("action", "key", "down_ms", "up_ms", "duration_ms", "held")})
+    return dict(keys=keys, context_keys=context, captured_mono_ms=start)
+
+
+def keyboard_subset(rows, events, per_action):
+    """Take separate windows with complete key edges. Never rank by outcome."""
+    actions = ("platform_down", "primary_skill", "move_left", "move_right", "jump", "wings")
+    chosen = {}
+    windows = defaultdict(list)
+    for action in actions:
+        count = 0
+        for row in rows:
+            if row["action"] != action or row["filter"] != "selected":
+                continue
+            if any(None in row[k].values() for k in ("early", "effect")):
+                continue
+            source = row["source"]
+            start = int(source["captured_mono_ms"])
+            end = row["start_ms"] + row["late_ms"]
+            session = row["session"]
+            if any(start <= b and end >= a for a, b in windows[session]):
+                continue
+            window = keyboard_window(row, events[session], start, end)
+            if not window:
+                continue
+            chosen[row["id"]] = window
+            windows[session].append((start, end))
+            count += 1
+            if count == per_action:
+                break
+        if count < per_action:
+            raise ValueError(f"{action} 只有 {count} 个符合条件的独立片段")
+    return [dict(row, **chosen[row["id"]]) for row in rows if row["id"] in chosen]
+
+
+def export_keyboard(results, sessions, root, dest, per_action):
+    if per_action < 1 or len({(s["preset"], s["knowledge"]) for s in sessions}) != 1:
+        raise ValueError("需要相同预设、知识版本和正数样本配额")
+    if dest.exists():
+        raise FileExistsError(dest)
+    events = {}
+    for session in sessions:
+        name = session["session"]
+        with (root / (name + ".events.jsonl")).open(encoding="utf8") as f:
+            next(f)
+            events[name] = [json.loads(line) for line in f]
+    pick(results)
+    rows = keyboard_subset(results, events, per_action)
+    group = "farm_" + sessions[0]["session"]
+    timeline, drafts = [], []
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
+        folder = Path(staging) / "review"
+        folder.mkdir()
+        for row in rows:
+            entry = dict(row["source"], source_group_id=group, choice="")
+            item = {k: v for k, v in row.items() if k not in ("sig", "source", "hash")}
+            for field in ("before", "after", "late"):
+                ref = row[field]
+                path = (root / ref).resolve()
+                if not path.is_relative_to(root) or Path(ref).is_absolute() or ".." in Path(ref).parts:
+                    raise ValueError("画面路径越界")
+                target = folder / ref
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+                digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                if field == "before" and digest != row["hash"]:
+                    raise ValueError("操作前画面校验失败 " + ref)
+                item[field + "_sha256"] = digest
+            timeline.append(item)
+            drafts.append(entry)
+        write_csv(folder / "review_candidates.csv", drafts)
+        write_csv(folder / "evidence.csv", [
+            {k: json.dumps(v, ensure_ascii=False) if isinstance(v, (list, tuple, dict)) else v
+             for k, v in r.items()} for r in timeline
+        ])
+        summary = dict(actions=sum(r["repeats"] for r in rows), selection={"selected": len(rows)},
+                       source_group_id=group, review_only=True, executable=False,
+                       counts=Counter(r["action"] for r in rows))
+        (folder / "keyboard.jsonl").write_text(
+            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in timeline), encoding="utf8")
+        (folder / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf8")
+        write_review(folder, folder, summary, timeline)
+        folder.rename(dest)
+    print(json.dumps(summary, ensure_ascii=False))
 
 
 def save(results, sessions, root, dest):
@@ -392,7 +516,7 @@ def save(results, sessions, root, dest):
             "min_mp": LOW_MP,
             "motion_threshold_px": 2,
             "mp_threshold_px": 2,
-            "exp_threshold_px": 3,
+            "exp_unit": "visible_total",
         },
         "jump_series": len(jumps),
         "jump_follow": Counter(r["follow"] or "other" for r in jumps),
@@ -402,12 +526,7 @@ def save(results, sessions, root, dest):
     }
     (dest / "skill_library.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf8")
     summary = {k: v for k, v in meta.items() if k not in ("templates", "sessions")}
-    rel = Path(os.path.relpath(root, dest)).as_posix() + "/"
-    template = Path(__file__).with_name("maple_demo_review.html").read_text(encoding="utf8")
-    payload = json.dumps({"root": rel, "summary": summary, "rows": timeline}, ensure_ascii=False).replace(
-        "<", r"\u003c"
-    )
-    (dest / "index.html").write_text(template.replace("/*DATA*/", payload), encoding="utf8")
+    write_review(dest, root, summary, timeline)
     main = meta["primary"]
     left = evidence([r for r in jumps if r["skill"] == "jump_series_left"])["left"]
     right = evidence([r for r in jumps if r["skill"] == "jump_series_right"])["right"]
@@ -428,7 +547,7 @@ def save(results, sessions, root, dest):
         "",
         f"小地图可比较的左右连跳有 {observed} 组，其中 {matched} 组向按键方向移动至少 2 像素。下方向配合跳跃中有 {drop['matching']}/{drop['observed']} 组可见下降至少 2 像素。这些是位移线索，落点仍需人工确认。",
         "",
-        f"主攻共 {len(attacks)} 次，{main['mp_decrease']['matching']} 个窗口内蓝条缩短至少 2 像素，{main['exp_increase']['matching']} 个窗口内经验条增加至少 3 像素。{main['overlapping']} 个窗口有后续按键，召唤物也可能产生收益。不能据此计算命中率。",
+        f"主攻共 {len(attacks)} 次，{main['mp_decrease']['matching']} 个窗口内蓝条缩短至少 2 像素，{main['exp_increase']['matching']} 个窗口内可见经验数字增长。{main['overlapping']} 个窗口有后续按键，召唤物也可能产生收益。不能据此计算命中率。",
         "",
         f"共 {len(skills)} 个模板，其中 {sparse} 个少于 3 例。低蓝片段 {counts['low_mp']} 个，未纳入常规动作候选。保留全部记录用于复盘。",
         "",
@@ -461,6 +580,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("data/raw/work"))
     parser.add_argument("--out", type=Path, required=True, help="指定新的输出目录，已有目录不会被覆盖")
+    parser.add_argument("--keyboard-per-action", type=int, help="每类按键导出指定数量的独立片段，包含前后画面和按键时序")
     parser.add_argument("sessions", nargs="+", help="同一轮录制按先后顺序列出示教编号")
     args = parser.parse_args()
     if len(set(args.sessions)) != len(args.sessions):
@@ -470,7 +590,10 @@ def main():
         rows, info = analyze_segment(args.root.resolve(), name)
         results.extend(rows)
         sessions.append(info)
-    save(results, sessions, args.root.resolve(), args.out.resolve())
+    if args.keyboard_per_action is not None:
+        export_keyboard(results, sessions, args.root.resolve(), args.out.resolve(), args.keyboard_per_action)
+    else:
+        save(results, sessions, args.root.resolve(), args.out.resolve())
 
 
 if __name__ == "__main__":

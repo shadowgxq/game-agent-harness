@@ -34,12 +34,16 @@ a{color:#79e4cb;text-decoration:none}#position{font-variant-numeric:tabular-nums
 <section id="metrics"></section>
 <footer><div id="source"></div>
 <p>方向键翻页。位移按小地图像素记录，向右、向下为正。后续画面只用于复盘。技能是否命中需结合目标反应核对，经验变化也可能来自召唤物。</p>
-<a href="skill_library.json">技能库草稿</a>　<a href="evidence.csv">全部片段证据</a></footer>
+<a id="library" href="skill_library.json">技能库草稿</a>　<a href="evidence.csv">全部片段证据</a></footer>
 </main>
 <script>
 const data=/*DATA*/;
 const get=id=>document.getElementById(id);
 const names={selected:'待审候选',similar:'相似画面',same_frame:'重复帧',low_mp:'低蓝',uncertain_hud:'读数不清',unfinished:'未见松键',ambiguous:'动作不明',no_frame:'缺图',reviewed_or_flagged:'已有审核记录'};
+if(data.rows[0]?.keys){
+  get('library').href='keyboard.jsonl';
+  get('library').textContent='键盘事件与截图索引';
+}
 const menu=(id,label,entries)=>{
   get(id).add(new Option(label,''));
   for(const [val,txt] of entries) get(id).add(new Option(txt,val));
@@ -64,15 +68,16 @@ function render(){
   const key=get('delay').value, late=key==='late', ev=late?r.effect:r.early;
   get('title').textContent=r.label+(r.repeats>1?' × '+r.repeats:'')+(r.follow?(r.follow==='wings'?' → 高跳':' → 主攻'):'');
   get('details').textContent=(names[r.filter]||r.filter)+'　·　段内动作 '+r.first+(r.last!==r.first?' – '+r.last:'')+'　·　按住 '+(r.held.join(' + ')||'无');
+  if(r.keys) get('details').textContent+='　·　'+r.keys.map(e=>e.key+' '+e.duration_ms+' ms').join(' → ');
   get('source').textContent=r.id+(r.duplicate?'　与 '+r.duplicate+' 相似':'')+'　｜　较晚观察窗口内新增动作　'+(r.late?(r.extra.join(' → ')||'无'):'未知');
   get('start').textContent='操作前　·　小地图 '+(r.xy?r.xy.join(', '):'未知');
   get('end').textContent=r[key]?'操作后　·　距首按 '+r[key+'_ms']+' 毫秒':'操作后　·　缺少画面';
   for(const [id,ref] of [['before',r.before],['outcome',r[key]]]){
     if(ref)get(id).src=data.root+ref;else get(id).removeAttribute('src');
   }
-  for(const [name,value] of [['水平位移',ev.dx],['纵向位移',ev.dy],['蓝条变化',ev.mp_delta],['经验条变化',ev.exp_delta]]){
+  for(const [name,value] of [['水平位移',ev.dx],['纵向位移',ev.dy],['蓝条变化',ev.mp_delta],['经验值变化',ev.exp_delta]]){
     const e=document.createElement('span'),v=document.createElement('b');
-    v.textContent=signed(value)+(value===null?'':' px');e.append(name+'　',v);get('metrics').append(e);
+    v.textContent=signed(value)+(value===null||name==='经验值变化'?'':' px');e.append(name+'　',v);get('metrics').append(e);
   }
 }
 function filter(){

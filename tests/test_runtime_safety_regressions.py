@@ -565,13 +565,22 @@ def test_failed_normal_release_stops_and_records_exactly_one_terminal_result(unk
     assert svc.release_owned_controls("retry").status == ReleaseStatus.API_ACCEPTED
 
 
-def test_no_target_pulse_reports_only_input_sequence_not_visible_game_success():
+@pytest.mark.parametrize("between_frames", [False, True])
+def test_no_target_pulse_reports_only_input_sequence_not_visible_game_success(between_frames):
     _, clock, svc, _, runtime = _runtime()
     runtime.step(_obs(clock), candidate_options=_options(), skill_duration_ms=40)
-    clock.advance(45)
+    hold_ms = runtime.active_skill.expires_mono_ms - clock.now_mono_ms()
+    assert 27 <= hold_ms <= 40
+    clock.advance(hold_ms - 1)
+    if between_frames:
+        assert runtime.release_due() is None and "right" in svc.held_controls
+    clock.advance(1)
+    if between_frames:
+        assert runtime.release_due() is None and not svc.held_controls
+        assert runtime.release_due() is None and not runtime.results
     runtime.step(_obs(clock), candidate_options=_options(), skill_duration_ms=40)
     assert svc.held_controls == {} and runtime.active_skill is None
-    result = runtime.results[0]
+    (result,) = runtime.results
     assert result.status == SkillStatus.SUCCEEDED and result.release_status == ReleaseStatus.API_ACCEPTED
     assert result.evidence["success_scope"] == "input_sequence_only"
     assert result.evidence["game_outcome_confirmed"] is False

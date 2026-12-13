@@ -17,7 +17,9 @@ from .agent_context import (
     query_for,
 )
 from .agent_store import encode, fingerprint
-from .manager import SUMMARY_FIELDS
+from .manager import SUMMARY_FIELDS, ManagerUnavailable
+from .maple_combat import CombatAssessment
+from .maple_progress import ATTACKS, ExperienceProgress, TrainingProgress
 from .research import Research
 
 
@@ -36,6 +38,9 @@ class Ticket:
 
 
 class Coordinator:
+    RECOVERABLE = frozenset(("no_progress", "no_available_actions", "unstable_decisions"))
+    RECOVERY_MS = 5000
+
     def __init__(
         self,
         store,
@@ -66,6 +71,7 @@ class Coordinator:
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="manager")
         self.research = Research(store, task, client, settings, self.log, clock)
         self.pending = None
+        self.blocked_since = None
         self.help = None
         self.last_problem = None
         self.repeated = False
@@ -86,15 +92,42 @@ class Coordinator:
         self.outcomes = {}
         self.last_action = None
         self.intent = fingerprint(instruction.strip())
+        self.worker_plans = False
+        self.progress = ExperienceProgress()
+        self.recovery_used = False
+        self.recovery_actions = None
+        self.recovery_until = None
         self.refreshed = False
 
     def now(self):
         return self.clock.now_mono_ms()
 
+    @property
+    def cloud_enabled(self):
+        return self.client is not None
+
+    def confirm_binding(self, character, preset, action, slot, frame, inferred):
+        identity = fingerprint([character, preset, action, slot])
+        self.store.confirm_binding(identity, action, slot, frame, self.task)
+        self.log("binding", dict(action=action, inferred=inferred, frame=frame))
+
     def log(self, kind, data):
         event_id = self.store.event(self.task, kind, data)
         self.output(dict(kind=kind, task=self.task, **data))
         return event_id
+
+    def discard(self, cause, **details):
+        """Advance the evidence cursor without manufacturing an action result."""
+        if isinstance(self.progress, TrainingProgress):
+            self.progress.metrics.discard(cause, details.get("wait_ms", 0))
+        self.latest = self.log("discard", dict(stage="before_input", cause=cause, **details))
+        self.changed = True
+        if self.recovery_actions is not None and self.recovery_until is None:
+            self.recovery_actions = None
+            self.generation += 1
+        if self.recovery_until is not None:
+            self.blocked = True
+            raise Halt("local_recovery_failed")
 
     def ticket(self):
         return Ticket(self.task, self.identity, self.scene, self.revision, self.generation, self.latest)
@@ -110,6 +143,36 @@ class Coordinator:
             and stamp.generation == current.generation
         )
 
+    def track_training(self, runtime):
+        self.progress = TrainingProgress(runtime["no_progress_skills"], runtime["max_failed_reviews"],
+                                         baseline=self.progress.baseline)
+        return self.progress
+
+    def start_combat(self, scope):
+        prior = self.store.combat_samples(scope) if scope else ()
+        window = self.store.combat_window(scope) if scope else None
+        self.progress.combat = CombatAssessment(scope, prior, window)
+
+    def finish_combat(self):
+        combat = getattr(self.progress, "combat", None)
+        if combat:
+            if combat.scope and (combat.new_samples or combat.window_record):
+                count = min(combat.new_samples, len(combat.samples))
+                samples = list(combat.samples)[-count:] if count else []
+                self.store.save_combat_samples(combat.scope, samples, combat.window_record)
+            self.log("combat_assessment", combat.report())
+
+    def remaining_ms(self):
+        """An active local instruction is bounded by the session's own monotonic deadline."""
+        remaining = float("inf") if self.expires is None else (self.expires - self.store.now()) * 1000
+        if self.recovery_until is not None:
+            remaining = min(remaining, self.recovery_until - self.now())
+        return remaining
+
+    def permits(self, ticket, reserve_ms=0):
+        return (not self.blocked and self.valid(ticket) and self.plan is not None
+                and self.remaining_ms() > reserve_ms)
+
     def snapshot(self):
         return dict(
             plan=self.plan,
@@ -121,7 +184,8 @@ class Coordinator:
             revision=self.revision,
             cursor=self.cursor,
             latest=self.latest,
-            expires=self.expires,
+            # Paused tasks have a finite resume window, including local tasks.
+            expires=self.expires if self.expires is not None else self.store.now() + self.settings["plan_ttl_s"],
         )
 
     def start(self, scene, state, facts):
@@ -130,8 +194,12 @@ class Coordinator:
         self.started = True
         if self.resuming and scene != self.scene:
             raise Halt("resume_scene_changed")
-        self.scene, self.latest_state, self.facts = scene, state, facts
+        self.scene, self.facts = scene, facts
         self.worker_plans = facts.get("operation_planning") == "qwen"
+        self.gain_goal = self.worker_plans and self.instruction.strip() in {
+            "经验增长", "确认经验增长", "在当前地图获得经验", "获得经验"
+        }
+        self._observe(state)
         self.scope = fingerprint([self.facts.get("experience_scope", self.identity), self.scene])
         self.facts = {k: v for k, v in facts.items() if k != "experience_scope"}
         self.log("task", dict(scene=scene, resumed=self.resuming, revision=self.revision))
@@ -143,6 +211,8 @@ class Coordinator:
         elif self.resuming:
             if not self.plan or self.expires <= self.store.now():
                 raise Halt("offline_plan_expired")
+            if self.worker_plans:
+                self.expires = None
             self.blocked = False
         else:
             # Offline mode takes a single user-specified objective, with no surrogate manager.
@@ -150,7 +220,8 @@ class Coordinator:
                 dict(
                     objective=self.instruction,
                     success="仅依据新的可见结果",
-                    interrupt="当前目标已完成或没有可行操作",
+                    interrupt=("目标达成或出现风险时停止，暂时无可行操作时等待新画面"
+                               if self.worker_plans else "当前目标已完成或没有可行操作"),
                     constraint="",
                     actions=list(self.capabilities),
                     state_fields=list(HUD_FIELDS),
@@ -159,6 +230,30 @@ class Coordinator:
                 ),
                 "local",
             )
+
+    def _observe(self, state):
+        self.latest_state = state
+        self.progress.observe(state)
+
+    def _goal_verified(self, inspection):
+        # Never let the model convert an intermediate skill into task completion.
+        goal = self.instruction.strip()
+        if self.worker_plans:
+            if self.gain_goal:
+                current = self.latest_state
+                return (self.progress.gain_at(current) or 0) > 0
+            # Training is continuous. A level, a hit or one successful inspection
+            # cannot prove completion of the user's open-ended instruction.
+            return False
+        if inspection:
+            return (self.plan and self.plan.get("inspect")
+                    and inspection.get("question") == self.plan["objective"] == goal
+                    and inspection.get("answer") == "yes")
+        required = {"向左移动": "progress_left", "向右移动": "progress_right",
+                    "展开历程任务提示": "tracker_open"}.get(goal)
+        return bool(required and self.feedback and self.feedback.get("confirmed")
+                    and self.feedback.get("effect") == required
+                    and self.feedback.get("revision") == self.revision)
 
     def _submit(self, role, cause):
         if not self.client:
@@ -171,7 +266,7 @@ class Coordinator:
         stage = self.plan or {}
         if self.worker_plans:
             stage = {key: value for key, value in stage.items() if key != "actions"}
-        delta = aggregate(self.store.since(self.task, self.cursor, kind="feedback"))
+        delta = aggregate(self.store.since(self.task, self.cursor, kind=("feedback", "discard")))
         focus = set(stage.get("actions", [])) | set(delta["actions"])
         facts = focused_facts(self.facts, self.capabilities, focus, full=full)
         query, relevant = query_for(
@@ -200,6 +295,11 @@ class Coordinator:
         )
         if self.worker_plans:
             request["operation_planning"] = "qwen"
+            request["task_type"] = "experience_gain" if self.gain_goal else "continuous"
+            request["gain_since_start"] = self.progress.gain_at(self.latest_state)
+            if isinstance(self.progress, TrainingProgress) and not full:
+                observed = self.help["observed"] if self.help else self.latest_state
+                request["training"] = self.progress.summary(observed)
         if facts:
             request["facts"] = facts
         if self.help:
@@ -242,6 +342,7 @@ class Coordinator:
                 evidence_count=len(delta["evidence"]),
             ),
         )
+        self._measure_blocking(self.blocked)
         self.dispatched_state = self._critical_state(self.latest_state)
         self.pending = (self.pool.submit(self.client.plan, role, request), role, cause, ticket, self.now())
 
@@ -264,12 +365,17 @@ class Coordinator:
         return {k: state.get(k) for k in ("tracker", "visible_slots", "level_estimate")}
 
     def _publish(self, proposal, role):
+        # A new plan supersedes any outstanding retry from the previous revision.
+        self.recovery_actions = self.recovery_until = None
         if proposal["decision"] != "keep":
             self.plan = {
                 k: proposal[k]
                 for k in ("objective", "success", "interrupt", "constraint", "actions", "state_fields")
             }
             self.feedback = self.last_action = None
+            if isinstance(self.progress, TrainingProgress):
+                self.progress.recent.clear()
+                self.progress.visited.clear()
             self.outcomes.clear()
             self.dependencies = {}
             if proposal["decision"] == "observe":
@@ -290,7 +396,10 @@ class Coordinator:
             self.log("discard", dict(cause="stale_research", topic=update["topic"]))
         self.notifications = []
         self.revision += 1
-        self.expires = self.store.now() + self.settings["plan_ttl_s"]
+        # Only continuous local training uses the session deadline. Keep the finite
+        # plan lifetime for navigation, observation and manager-issued objectives.
+        self.expires = (None if self.worker_plans and not self.client
+                        else self.store.now() + self.settings["plan_ttl_s"])
         self.blocked = self.escalated = self.refreshed = False
         self.replanning = False
         self.help = self.last_wait = None
@@ -344,12 +453,7 @@ class Coordinator:
             raise Halt("manager_pause")
         inspection = (self.help or {}).get("observed", {}).get("inspection", {})
         if decision == "complete":
-            confirmed = inspection.get("answer") == "yes" or (
-                not inspection
-                and self.feedback
-                and self.feedback.get("confirmed")
-                and self.feedback.get("revision") == self.revision
-            )
+            confirmed = self._goal_verified(inspection)
             if not confirmed or not self.plan or not stamp.evidence or stamp.evidence != self.latest:
                 return self._replan("completion_unverified", "没有证据确认用户目标完成。请安排下一步或补充观察。")
             self.log("complete", dict(role=role, reason=proposal["reason"], evidence=stamp.evidence))
@@ -380,7 +484,7 @@ class Coordinator:
                 self.help and (self.help["reason"] != "worker_review" or self.repeated)
             ):
                 return self._replan("unresolved_review", "原步骤无法继续，请根据最新证据调整目标或动作。")
-            if self.expires <= self.store.now():
+            if self.remaining_ms() <= 0:
                 return self._replan("expired_plan_requires_revision", "原计划已过期，请重新制定当前步骤。")
         self.cursor = stamp.evidence
         self.changed = self.latest > self.cursor
@@ -390,9 +494,74 @@ class Coordinator:
         self._replan("research_unresolved", f"{topic} 未核实（{status}）。只安排不依赖该结论的步骤。",
                      role="luna")
 
+    def recovery_exclusion(self, reason, observed=None):
+        if reason != "no_progress" or not self.last_action or self.last_action["confirmed"]:
+            return None
+        action = self.last_action["action"]
+        if action in ATTACKS and isinstance(self.progress, TrainingProgress):
+            state = self.latest_state if observed is None else observed
+            return self.progress.repeated_attack(state.get("minimap_xy"))
+        return action
+
+    def _recover(self, cause):
+        """One fresh Qwen choice under the existing plan after a released review."""
+        if (not self.worker_plans or not self.help or not self.help["allow_recovery"]
+                or self.help["reason"] not in self.RECOVERABLE
+                or not self.plan or self.plan.get("inspect")
+                or self.remaining_ms() <= 0 or self.replanning or self.escalated or self.await_topic
+                or not self.store.valid(self.dependencies)):
+            return False
+        observed = self.help["observed"]
+        # In a live training loop a retry is a fresh choice within the same
+        # plan. The plan expiry still applies during a transient cloud outage.
+        continuous = isinstance(self.progress, TrainingProgress)
+        if self.recovery_used and not continuous:
+            return False
+        visual = observed.get("visual", {})
+        if (self.help["input_state"] != "released" or not observed.get("minimap_xy")
+                or observed["minimap_xy"] != self.latest_state.get("minimap_xy")
+                or self._critical_state(observed) != self._critical_state(self.latest_state)
+                or visual.get("risk") != "clear" or visual.get("footing") != "standing"
+                or visual.get("player") not in ("left", "center", "right")):
+            return False
+        excluded = self.recovery_exclusion(self.help["reason"], observed)
+        available = set(observed.get("available_actions", ())) & set(self.plan["actions"])
+        if not available - {excluded}:
+            return False
+        self.recovery_used = True
+        self.recovery_until = None if continuous else self.now() + self.RECOVERY_MS
+        self.recovery_actions = frozenset(available - {excluded})
+        self.generation += 1
+        self.blocked = False
+        self.log("local_recovery", dict(cause=cause, reason=self.help["reason"], excluded=excluded,
+                                        revision=self.revision, limit_ms=None if continuous else self.RECOVERY_MS))
+        self.help = None
+        return True
+
+    def _measure_blocking(self, blocked):
+        if not self.client or not isinstance(self.progress, TrainingProgress):
+            return
+        if blocked and self.blocked_since is None:
+            self.blocked_since = self.now()
+        elif not blocked and self.blocked_since is not None:
+            self.progress.metrics.totals["manager_wait_ms"] += self.now() - self.blocked_since
+            self.blocked_since = None
+
     def poll(self, state):
+        try:
+            return self._poll(state)
+        finally:
+            self._measure_blocking(self.blocked)
+
+    def _poll(self, state):
         """Called between actions only, never while a key is held."""
-        self.latest_state = state
+        self._observe(state)
+        if self.recovery_until is not None and self.remaining_ms() <= 0:
+            raise Halt("local_recovery_expired")
+        if self.gain_goal and not self.client and self._goal_verified({}):
+            self.log("complete", dict(role="local", reason="experience_gain",
+                                      gain=self.progress.gain_at(state)))
+            raise Halt("completed")
         for update in self.research.updates():
             if update["revision"] != self.revision:
                 self.log("discard", dict(cause="stale_research", topic=update["topic"]))
@@ -411,6 +580,12 @@ class Coordinator:
         if self.pending:
             future, role, cause, stamp, start = self.pending
             if self.now() - start >= self.settings["deadline_ms"]:
+                self.pending = None
+                # Never override a completed (possibly explicit pause) response with a retry.
+                running = not future.done()
+                future.cancel()
+                if running and cause == "request_review" and self._recover("manager_timeout"):
+                    return None
                 raise Halt("manager_timeout")
             if future.done():
                 self.pending = None
@@ -426,12 +601,22 @@ class Coordinator:
                     self.generation += 1
                     self._submit("luna", "changed_evidence")
                 elif self.valid(stamp):
+                    try:
+                        proposal = future.result()
+                    except ManagerUnavailable:
+                        if cause == "request_review" and self._recover("manager_unavailable"):
+                            return None
+                        raise
                     self.log("response", dict(role=role, elapsed_ms=self.now() - start))
-                    self._accept(future.result(), role, stamp)
+                    self._accept(proposal, role, stamp)
                 else:
                     self.log("discard", dict(cause="superseded_" + cause))
+        if self.recovery_until is not None:
+            return self.plan
         if not self.pending and not self.await_topic:
             if self.help:
+                if not self.client and self._recover("local_only"):
+                    return None
                 if self.repeated and not self.replanning:
                     self._replan("repeated_review", "相同计划和观测再次产生相同阻碍。请换用其他可行步骤。")
                 else:
@@ -439,20 +624,23 @@ class Coordinator:
             elif self.notifications:
                 self._submit("luna", "knowledge_update")
             elif self.plan:
-                remaining = (self.expires - self.store.now()) * 1000
+                remaining = self.remaining_ms()
                 if remaining <= self.settings["deadline_ms"] and self.client:
                     self._submit("luna", "renew")
-                elif self.client and self.now() - self.last_review >= self.settings["review_check_s"] * 1000:
+                elif (self.client and not self.worker_plans
+                      and self.now() - self.last_review >= self.settings["review_check_s"] * 1000):
                     self.last_review = self.now()
                     if self.changed:
                         self._submit("luna", "periodic")
-        if self.plan and self.expires <= self.store.now():
+        if self.plan and self.remaining_ms() <= 0:
             self.blocked = True
             if not self.pending and not self.await_topic:
                 raise Halt("plan_expired")
         return None if self.blocked else self.plan
 
-    def request_review(self, reason, frame, state):
+    def request_review(self, reason, frame, state, *, allow_recovery=False):
+        if self.recovery_until is not None:
+            raise Halt("local_recovery_failed")
         if self.help:
             if (
                 any(self.help["observed"].get(key) != value for key, value in state.items())
@@ -461,8 +649,8 @@ class Coordinator:
                 self.latest = self.log(
                     "additional_evidence", dict(frame=frame, reason=reason, observed=state)
                 )
-                self.help = dict(self.help, frame=frame, observed=state, reason=reason)
-                self.latest_state = state
+                self.help = dict(self.help, frame=frame, observed=state, reason=reason, allow_recovery=allow_recovery)
+                self._observe(state)
                 if self.pending:
                     # Coalesce new evidence while the previous proposal is still running.
                     self.generation += 1
@@ -480,9 +668,12 @@ class Coordinator:
             frame=frame,
             reason=reason,
             input_state="released",
+            allow_recovery=allow_recovery,
             observed=state,
             last_result=self.last_action,
         )
+        if isinstance(self.progress, TrainingProgress):
+            self.help["diagnosis"] = self.progress.diagnosis(state) if reason == "no_progress" else reason
         self.latest = self.log("help", self.help)
         if self.pending:
             self.pending[0].cancel()
@@ -501,8 +692,21 @@ class Coordinator:
         return dict(last, contrasts=[value for key, value in outcomes.items() if key != current])
 
     def record(self, feedback):
+        self.progress.record(feedback)
+        self.latest_state = feedback["after"]
         self.latest = self.log("feedback", feedback)
         self.feedback = dict(feedback, id=self.latest)
+        if self.recovery_actions is not None:
+            continuous = self.recovery_until is None
+            confirmed = (self.remaining_ms() > 0 and feedback["accepted"] and feedback["confirmed"]
+                         and feedback["action"] in self.recovery_actions)
+            self.log("recovery_result", dict(action=feedback["action"], confirmed=confirmed,
+                                              exp_gain=feedback.get("exp_gain")))
+            self.recovery_actions = self.recovery_until = None
+            self.generation += 1
+            if not confirmed and not continuous:
+                self.blocked = True
+                raise Halt("local_recovery_failed")
         if feedback["action"] != "wait":
             self.last_problem = None
             self.repeated = False
@@ -536,12 +740,16 @@ class Coordinator:
         """The host must release and close the backend before calling this method."""
         if self.finished:
             return
+        self._measure_blocking(False)
         self.finished = True
         self.generation += 1
         if self.pending:
             self.pending[0].cancel()
         self.pool.shutdown(wait=False, cancel_futures=True)
-        status = "paused" if pause and self.plan and released and not self.blocked else "closed"
+        can_pause = self.plan and released and not self.blocked and self.recovery_until is None
+        status = "paused" if pause and can_pause else "closed"
+        if released:
+            self.finish_combat()
         self.log("end", dict(status=status, reason=reason, released=released))
         self.store.save(self.task, self.snapshot(), status=status)
         try:
@@ -556,6 +764,8 @@ class Coordinator:
                     outcome=aggregate(rows),
                     prior=self.store.experience(self.scope, self.instruction),
                 )
+                if isinstance(self.progress, TrainingProgress):
+                    request["training"] = self.progress.summary(self.latest_state)
                 started = self.now()
                 self.log(
                     "dispatch",
@@ -569,9 +779,14 @@ class Coordinator:
                     ),
                 )
                 summary = self.client.call("summary", request, SUMMARY_FIELDS)
-                if summary["assessment"] == "support" and not any(
-                    r["kind"] == "feedback" and r["accepted"] and r["confirmed"] for r in rows
-                ):
+                supported = any(r["kind"] == "feedback" and r["accepted"] and r["confirmed"] for r in rows)
+                if self.worker_plans:
+                    gain = self.progress.gain_at(self.latest_state)
+                    supported = supported and bool(gain)
+                    if isinstance(self.progress, TrainingProgress) and self.progress.metrics.frames:
+                        metrics = self.progress.metrics
+                        supported = supported and metrics.input_started and gain > (metrics.before_input_gain or 0)
+                if summary["assessment"] == "support" and not supported:
                     summary = dict(summary, assessment="uncertain")
                 self.log("summary", dict(summary, elapsed_ms=self.now() - started))
                 self.store.save_summary(self.task, summary)

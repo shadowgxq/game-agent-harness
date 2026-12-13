@@ -10,7 +10,11 @@ import numpy as np
 
 from .capture import CapturedFrame
 from .contracts import Observation
-from .maple_movement import LEFT, RIGHT
+from .maple_experience import Experience, read_experience
+from .maple_markers import health_bars, markers, minimap_marker, nearby_targets
+from .maple_movement import LEFT, RIGHT, lateral_landings, platform_support, upper_landing, walking_limits
+from .maple_runes import RuneSight
+from .maple_summons import buff_visible
 from .window_locator import WindowInfo
 
 
@@ -30,6 +34,66 @@ class View:
     play: np.ndarray | None = None
     level_crop: np.ndarray | None = None
 
+    player: tuple | None = None
+    tags: tuple = ()
+    bars: tuple = ()
+    rune: RuneSight = RuneSight()
+
+    def changed_fraction(self, other):
+        if self.play is None or other.play is None or self.play.shape != other.play.shape:
+            return None
+        return float((cv2.absdiff(self.play, other.play) > 45).mean())
+
+    def matches_scene(self, other):
+        if (self.tracker != other.tracker or
+                self.obs.player_state.get("level_signature") != other.obs.player_state.get("level_signature")):
+            return False
+        changed = self.changed_fraction(other)
+        return changed is not None and changed <= 0.18
+
+    def scroll_offset(self, other):
+        """Screen displacement for a stationary player during camera follow, or None."""
+        if (not self.xy or self.xy != other.xy or not self.player or not other.player
+                or self.obs.scene_id != other.obs.scene_id or self.tracker != other.tracker
+                or self.obs.player_state.get("level_signature") != other.obs.player_state.get("level_signature")
+                or self.play is None or other.play is None or self.play.shape != other.play.shape):
+            return None
+        # play is a 480 x 270 crop from the 768 x 576 overview. Nameplate coordinates
+        # are still in the 1024 x 768 capture. Require agreement with independent image motion.
+        (dx, dy), confidence = cv2.phaseCorrelate(self.play.astype(np.float32), other.play.astype(np.float32))
+        if not (confidence >= .25 and abs(dx) <= 60 and abs(dy) <= 36):
+            return None
+        screen = (round(dx / .75), round(dy / (.75 * 270 / 330)))
+        if any(abs(b-a-delta) > 12 for a,b,delta in zip(self.player,other.player,screen)):
+            return None
+        x, y = round(dx), round(dy)
+        h, w = self.play.shape
+        first = self.play[max(0,-y):h-max(0,y), max(0,-x):w-max(0,x)]
+        last = other.play[max(0,y):h-max(0,-y), max(0,x):w-max(0,-x)]
+        if x == y == 0:
+            return None
+        # The estimated translation is rounded to integral pixels. Compare at the
+        # same resolution after suppressing single-pixel resampling differences.
+        residual = cv2.absdiff(cv2.GaussianBlur(first, (3, 3), 0), cv2.GaussianBlur(last, (3, 3), 0))
+        if (residual > 45).mean() > .18:
+            return None
+        return screen
+
+    @property
+    def targets(self):
+        return nearby_targets(self.player, self.tags)
+
+    @property
+    def tag_layer(self):
+        if self.targets:
+            return "same"
+        if self.player:
+            x, y = self.player
+            labels = [(abs(v+20-y), v+20-y) for u, v in self.tags if abs(u+42-x) <= 360]
+            if labels:
+                return "above" if min(labels)[1] < 0 else "below"
+        return "unknown"
+
     @property
     def xy(self):
         xy = self.obs.player_state.get("minimap_xy")
@@ -43,11 +107,15 @@ class View:
 class MapleScene:
     """Coordinates below are minimap pixels at 1x UI zoom, not world coordinates."""
 
-    def __init__(self, target: WindowInfo, *, resources=None, slots=None):
+    def __init__(self, target: WindowInfo, *, resources=False, slots=None):
         self.title_reference = None
+        self.forest_layout = None
+        self.experience = Experience()
         self.level_reference = None
         self.resources = resources
         self.slots = slots or {}
+        self.summon_keys = ()
+        self.summon_icons = {}
         self.window = target
         self.zoom = {(1024, 768): 1, (1920, 1080): 1, (2560, 1440): 2}.get((target.width, target.height))
         if not self.zoom:
@@ -112,14 +180,37 @@ class MapleScene:
             packed[:, :768] = cv2.resize(screen, (768, 576), interpolation=cv2.INTER_AREA)
             evidence = packed[:, 768:]
             evidence[:170] = pixels[:170, :230]
+            # Quest Helper lives at the right edge of the calibrated training HUD.
+            evidence[277:297, :224] = pixels[50:70, 800:1024]
             evidence[170:193, :180] = pixels[715:738, 435:615]
             evidence[193:207, :50] = pixels[694:708, 435:485]
             evidence[207:271, :128] = pixels[760:768].reshape(64, 128, 3)
-            for i, slot in enumerate(self.slots.values()):
+            for i, (name, slot) in enumerate(self.slots.items()):
                 x, y, w, h = slot["roi"]
-                evidence[271, i, 0] = (
-                    hashlib.sha256(pixels[y : y + h, x : x + w].tobytes()).hexdigest() == slot["digest"]
-                )
+                # Expanded hotbar shifts the Q/W/E/R row six slots to the left.
+                columns = (x, x-210) if (y, w, h) == (687, 30, 30) and x in (851, 886, 921, 956) else (x,)
+                for left in columns:
+                    icon = pixels[y:y+h, left:left+w]
+                    if hashlib.sha256(icon.tobytes()).hexdigest() == slot["digest"]:
+                        evidence[271, i, 0] = 1
+                        break
+                if name in self.summon_keys:
+                    if evidence[271, i, 0] and name not in self.summon_icons:
+                        self.summon_icons[name] = icon.copy()
+                    if name in self.summon_icons:
+                        evidence[271, i, 1] = buff_visible(pixels, self.summon_icons[name])
+            # Only coordinates survive the original-resolution marker pass.
+            player, tags = markers(pixels)
+            if player:
+                bars = health_bars(pixels)[:32]
+                evidence[272, 1, 0] = len(bars)
+                buf = np.asarray(bars, dtype="<u2").tobytes()
+                evidence[274].reshape(-1)[:len(buf)] = np.frombuffer(buf, np.uint8)
+                points = (player, *tags[:32])
+                evidence[272, 0, 0] = len(points)
+                data = np.asarray(points, dtype="<u2").tobytes()
+                evidence[273].reshape(-1)[:len(data)] = np.frombuffer(data, np.uint8)
+            RuneSight.detect(pixels).pack(evidence[275])
             return packed
         packed = np.zeros((340, 940, 3), np.uint8)
         packed[:, :460] = pixels[:340, :460]
@@ -133,8 +224,8 @@ class MapleScene:
         mana = float((mp[:, 0] - mp[:, 2] > 70).mean())
         digits = evidence[193:207, :50]
         ink = (digits[:, :, 2] > 200) & (digits[:, :, 0] < 130) & (digits[:, :, 1] > 140)
-        if ink.sum() < 30 or health < self.resources["min_hp"] or mana < self.resources["min_mp"]:
-            raise TaskStop("low_resources_or_unreadable_hud")
+        if ink.sum() < 30:
+            raise TaskStop("unreadable_hud")
         # Animated scenery under the translucent HUD changes antialiased edges.
         # Compare solid strokes to the original mask, never to a drifting last frame.
         core = ink & (digits[:, :, 2] > 240)
@@ -145,12 +236,12 @@ class MapleScene:
         if self.level_reference is None:
             self.level_reference = ink, core
         exp = evidence[207:271, :128].reshape(8, 1024, 3)
-        yellow = ((exp[:, :, 1] > 160) & (exp[:, :, 2] > 140) & (exp[:, :, 0] < 90)).sum(0) >= 4
-        end = np.flatnonzero(yellow[1:] & yellow[:-1])
+        total, percent = read_experience(exp) or (None, None)
         return dict(
             hp=round(health, 3),
             mp=round(mana, 3),
-            exp_bar=int(end[-1] + 2) if end.size else 0,
+            exp_total=total,
+            exp_bp=percent,
             level_signature=hashlib.sha256(self.level_reference[0].tobytes()).hexdigest(),
             visible_slots=[name for i, name in enumerate(self.slots) if evidence[271, i, 0]],
         )
@@ -171,7 +262,7 @@ class MapleScene:
             raise TaskStop("invalid_layout")
         z = self.zoom
         hud = img[: 20 * z : z, : 230 * z : z]
-        tracker = self._tracker(hud)
+        tracker = self._tracker(full[277:297, 768:] if full is not None else hud)
         center = img[:270, 460:]
         self._check_modal(center)
         # At 2x the minimap itself sits 10 logical pixels further up and left.
@@ -199,14 +290,13 @@ class MapleScene:
         # Compact minimaps show platforms in the area used by map titles on
         # expanded minimaps. Use the same dot geometry as the demo analyzer.
         top = 30 if scene_id == "maplestory_n_generic" else 73
-        roi = mini[top - offset : 158 - offset, LEFT - offset : RIGHT + 1 - offset]
-        # The player dot has a yellow rim and a lighter 12-pixel core.
-        mask = cv2.inRange(roi, (28, 216, 248), (77, 242, 255))
-        _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
-        dots = [[int(a) + LEFT + 3, int(b) + top + 3]
-                for a, b, w, h, area in stats[1:] if (w, h, area) == (6, 6, 24)]
-        xy = dots[0] if len(dots) == 1 else None
-        state = {"minimap_xy": xy, "tracker": tracker}
+        # LEFT and RIGHT bound the centre, not the six-pixel marker itself.
+        # Keep the full dot at either edge without expanding the walking range.
+        roi = mini[top - offset : 158 - offset, LEFT - 3 - offset : RIGHT + 3 - offset]
+        xy = minimap_marker(roi, left=LEFT - 3, top=top)
+        if xy and not LEFT <= xy[0] <= RIGHT:
+            xy = None
+        state = {"minimap_xy": list(xy) if xy else None, "tracker": tracker}
         unknown = tuple(k for k, v in state.items() if v in (None, "unknown"))
         obs = Observation(
             frame.frame_id,
@@ -222,10 +312,34 @@ class MapleScene:
         panel = np.zeros((270, 230, 3), dtype=np.uint8)
         panel[:170] = overview
         picture = np.hstack((center, panel))
+        points, bars = [], []
         if full is not None:
+            count = int(full[272, 768, 0])
+            if count > 33:
+                raise TaskStop("invalid_layout")
+            raw = full[273, 768:].reshape(-1)[:4*count]
+            points = [tuple(row) for row in raw.view("<u2").reshape(-1, 2).tolist()]
+            count = int(full[272, 769, 0])
+            if count > 32:
+                raise TaskStop("invalid_layout")
+            raw = full[274, 768:].reshape(-1)[:6*count]
+            bars = [tuple(row) for row in raw.view("<u2").reshape(-1, 3).tolist()]
+            terrain = platform_support(mini)
+            if self.forest_layout is None:
+                self.forest_layout = terrain is not None
+            if self.forest_layout != (terrain is not None):
+                raise TaskStop("map_changed")
+            if terrain is not None and xy:
+                state["walk_limits"] = walking_limits(terrain, xy)
+                state["upper_landing"] = upper_landing(terrain, xy)
+                state["lateral_landings"] = lateral_landings(terrain, xy)
             picture = full[:, :768]
             state.update(self.resources_state(full[:, 768:]))
-            obs = replace(obs, player_state=state)
+            if self.summon_keys:
+                state["active_summons"] = [name for i, name in enumerate(self.slots) if full[271,768+i,1]]
+            self.experience.update(state, frame.captured_mono_ms)
+            missing = tuple(k for k in ("exp_total", "exp_bp") if state[k] is None)
+            obs = replace(obs, player_state=state, unknown_fields=unknown + missing)
         ok, encoded = cv2.imencode(".jpg", picture)
         if not ok:
             raise TaskStop("encode_failed")
@@ -234,52 +348,6 @@ class MapleScene:
             encoded.tobytes(),
             cv2.cvtColor(center, cv2.COLOR_BGR2GRAY),
             full[193:207, 768:818].copy() if full is not None else None,
+            points[0] if points else None, tuple(points[1:]), tuple(bars),
+            RuneSight.unpack(full[275, 768:]) if full is not None else RuneSight(),
         )
-
-
-def terrain_shift(before, after):
-    """Measure shared horizontal terrain drift outside the central animated avatar."""
-    if before is None or after is None:
-        return None
-    h, w = before.shape
-    mask = np.zeros_like(before)
-    mask[h // 2 :, : w * 2 // 5] = 255
-    mask[h // 2 :, w * 3 // 5 :] = 255
-    points = cv2.goodFeaturesToTrack(before, 100, 0.02, 7, mask=mask)
-    if points is None or len(points) < 12:
-        return None
-    moved, ok, err = cv2.calcOpticalFlowPyrLK(before, after, points, None, maxLevel=2)
-    delta = (moved - points).reshape(-1, 2)
-    valid = (ok.ravel() == 1) & (err.ravel() < 12) & (np.abs(delta[:, 1]) < 4)
-    if valid.sum() < 12:
-        return None
-    dx = float(np.median(delta[valid, 0]))
-    inliers = valid & (np.abs(delta[:, 0] - dx) < 2)
-    left = points[:, 0, 0] < w // 2
-    if inliers.sum() < 0.65 * valid.sum() or min((inliers & left).sum(), (inliers & ~left).sum()) < 4:
-        return None
-    return round(dx, 2)
-
-
-def movement_evidence(before: View, after: View):
-    """Opposite terrain scroll indicates relative movement. Conflicting cues never pass."""
-    shift = terrain_shift(before.play, after.play)
-    dx = None
-    if before.xy and after.xy:
-        if abs(before.xy[1] - after.xy[1]) > 2:
-            raise TaskStop("platform_changed")
-        dx = after.xy[0] - before.xy[0]
-        if abs(dx) > 10:
-            raise TaskStop("marker_jump")
-    evidence = {"terrain_dx": shift, "minimap_dx": dx}
-    if shift is not None and 3 <= abs(shift) <= 65:
-        if dx and shift * dx > 0:
-            raise TaskStop("conflicting_motion")
-        direction = "right" if shift < 0 else "left"
-        evidence["source"] = "terrain_scroll"
-    elif dx:
-        direction = "right" if dx > 0 else "left"
-        evidence["source"] = "minimap_delta"
-    else:
-        return None, evidence
-    return "progress_" + direction, evidence

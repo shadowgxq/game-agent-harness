@@ -82,7 +82,7 @@ sources:
     checked_on: "2026-12-12"
 
 worker_rules:
-  - 练级时 Manager 给阶段目标，Qwen 看图自主规划连续 3–5 步，执行器按当前预设映射到键鼠。
+  - 练级时 Manager 给阶段目标，Qwen 看图选择当前快照中的一项技能，完成后重新观察，执行器按当前预设映射到键鼠。
   - 技能说明描述功能。当前绑定、槽位和资源以本次观测为准。
 budgets:
   manager_chars: 12000

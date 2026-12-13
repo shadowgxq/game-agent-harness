@@ -84,7 +84,7 @@ def test_end_to_end_closed_loop_with_fixture_fake_input_and_guard_recovery() -> 
     # 2. Execute one full short skill to completion
     assert runtime.step(obs0, candidate_options=options, skill_duration_ms=80) is None
     assert "right" in fake_input.held_controls
-    clock.advance(85)
+    clock.advance(runtime.active_skill.expires_mono_ms - clock.now_mono_ms() + 5)
     obs1 = Observation("obs_1", "sess_e2e", clock.now_mono_ms(), "frames/1.png", scene_id="room_a")
     assert runtime.step(obs1, candidate_options=options, skill_duration_ms=80) is None
     assert fake_input.held_controls == {}

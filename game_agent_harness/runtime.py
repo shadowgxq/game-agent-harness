@@ -5,9 +5,11 @@ from __future__ import annotations
 import copy
 import itertools
 from dataclasses import dataclass
+from random import Random
 import threading
 from typing import Any, Callable, Optional, Protocol, Sequence, runtime_checkable
 
+from game_agent_harness.button_timing import DEFAULT_JITTER_MS, sample_hold_ms
 from game_agent_harness.clock import Clock
 from game_agent_harness.config import RuntimeConfig
 from game_agent_harness.contracts import (
@@ -145,6 +147,7 @@ class AgentRuntime:
         manager: Optional[ManagerClient] = None, worker: Optional[WorkerClient] = None,
         session_id: str = "session_default",
         client_region: Optional[tuple[int, int, int, int]] = None,
+        timing_rng: Optional[Random] = None,
     ) -> None:
         self._config = config
         self._clock = clock
@@ -154,6 +157,7 @@ class AgentRuntime:
         self._worker = worker or RuleWorker()
         self._session_id = session_id
         self._client_region = client_region
+        self._timing_rng = Random() if timing_rng is None else timing_rng
         self._lock = threading.RLock()
         self._step_lock = threading.Lock()
         self._plan_generation = 0
@@ -612,6 +616,11 @@ class AgentRuntime:
                 return self._stop("invalid_target_platform", observation=observation, status=SkillStatus.FAILED, **callbacks)
             skill.held_control_id = key.lower()
             skill.press_id = f"press_{skill.action_id}"
+            if not click:
+                # A caller's skill budget remains a hard upper bound.
+                jitter = min(DEFAULT_JITTER_MS, max(1, skill_duration_ms // 3))
+                hold = sample_hold_ms(self._timing_rng, skill_duration_ms, jitter, ceiling_ms=skill_duration_ms)
+                skill.expires_mono_ms = now + hold
             skill.feedback_deadline_mono_ms = (
                 skill.expires_mono_ms + self._config.runtime["target_stable_ms"]
                 + self._config.runtime["rolling_window_ms"]
@@ -771,21 +780,6 @@ class AgentRuntime:
             self._pending_choice = None
             self._pending_snapshot = None
         return None
-
-    def _finish_active_skill(self, status: SkillStatus, *, evidence: dict[str, Any]) -> None:
-        """Compatibility helper; visible target success is decided only by feedback."""
-        with self._lock:
-            skill = self._active_skill
-            if skill is None:
-                return
-            self._release_active_input(skill)
-            if status == SkillStatus.SUCCEEDED and any(
-                skill.option.args.get(k) is not None for k in ("target_platform", "target_effect")
-            ):
-                raise ValueError("Target-bearing skills require visible feedback verification")
-            self._active_skill = None
-            evidence = {**evidence, "success_scope": "input_sequence_only", "game_outcome_confirmed": False}
-            self._record_terminal(skill, status, evidence, skill.release_status)
 
     def record_edge_failure(self, edge_id: str) -> bool:
         with self._lock:

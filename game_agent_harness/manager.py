@@ -19,6 +19,10 @@ class ManagerError(RuntimeError):
     pass
 
 
+class ManagerUnavailable(ManagerError):
+    """Transient transport failure, distinct from invalid or refused proposals."""
+
+
 def load_dotenv_file(path: Path) -> dict[str, str]:
     """Read key=value pairs from a local .env file without mutating os.environ or logging values."""
     if not path.is_file():
@@ -123,7 +127,11 @@ def send(url, headers, payload, timeout):
             reply.raise_for_status()
             return reply.json()
     except httpx.HTTPStatusError as exc:
-        raise ManagerError(f"Responses HTTP {exc.response.status_code}") from None
+        status = exc.response.status_code
+        error = ManagerUnavailable if status in (408, 429, 500, 502, 503, 504) else ManagerError
+        raise error(f"Responses HTTP {status}") from None
+    except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        raise ManagerUnavailable(f"Responses {type(exc).__name__}") from None
     except (httpx.HTTPError, ValueError) as exc:
         raise ManagerError(f"Responses {type(exc).__name__}") from None
 
@@ -207,7 +215,7 @@ class RoleClient:
         if role in ("sol", "luna"):
             instructions += GUIDANCE
             instructions += (
-                "objective 写当前阶段要达成的结果，success 写可观察的核验标准。reason 会直接交给 Qwen，请简短说明依据和本轮策略。遇到停滞或经验持续不变时，应具体说明如何调整。Qwen 根据实时画面和操作手册规划连续 3–5 步。"
+                "objective 写当前阶段要达成的结果，success 写可观察的核验标准。reason 会直接交给 Qwen，请简短说明依据和本轮策略。遇到停滞或经验持续不变时，应具体说明如何调整。Qwen 对当前截图只选择一项技能，执行后重新观察。exp_total 是当前等级经验值，exp_bp 单位为百分之一百分点。经验不能归因于单次攻击，位移和命中都不能证明练级目标完成。discarded 汇总执行前废弃的选择及决策耗时，不能计作出手、未命中或移动失败。training 提供近15秒和60秒同级经验增量、实际观测毫秒和读数覆盖率。按可比时长评估收益，缺失读数不算零增长。recent 只记录近期动作证据，效果未确认不能推断为未命中。"
                 if payload.get("operation_planning") == "qwen"
                 else "actions 从 capabilities 选用，参考 available_actions 当前可选项。"
             )

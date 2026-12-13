@@ -76,10 +76,63 @@ def test_no_location_guess_if_multiple_dots_or_bad_layout():
     double = np.maximum(scene(), scene(110))
     assert demo.features(double)["xy"] is None
     assert demo.features(scene())["xy"] == (63, 52)
-    assert demo.features(scene())["exp"] == 80
+    assert demo.features(scene())["exp"] is None
     assert demo.outcome(demo.features(double), demo.features(scene()))["dx"] is None
     with pytest.raises(ValueError):
         demo.features(scene()[:770, :900])
+
+
+def test_keyboard_window_requires_complete_matching_chord():
+    row = dict(first=2, last=2, before="jump.png", action="jump", repeats=1,
+               source=dict(decision_mono_ms="1000", candidates_json=json.dumps([
+                   dict(id="jump", args=dict(key="space")), dict(id="move_left", args=dict(key="left")),
+               ])))
+    left = dict(action="move_left", key="left", down_ms=850, up_ms=1050, duration_ms=200, held=[])
+    jump = dict(event(1000), key="space", duration_ms=80, frame_ref="jump.png")
+    window = demo.keyboard_window(row, [left, jump], 990, 1900)
+    assert window["keys"][0]["key"] == "space" and window["context_keys"] == [left]
+    for invalid in [dict(up_ms=None), dict(duration_ms=50), dict(key="a"), dict(frame_ref="other.png")]:
+        assert demo.keyboard_window(row, [left, dict(jump, **invalid)], 990, 1900) is None
+    assert demo.keyboard_window(row, [dict(left, up_ms=900, duration_ms=50), jump], 990, 1900) is None
+
+
+def test_balanced_keyboard_export_is_self_contained_and_pending(tmp_path):
+    session = "demo_0123456789abcdef"
+    bindings = dict(jump="space", move_left="left", move_right="right", primary_skill="a",
+                    platform_down="down", wings="w")
+    candidates = json.dumps([dict(id=a, args=dict(key=k)) for a, k in bindings.items()])
+    events, rows = [], []
+    for i, (action, key) in enumerate(bindings.items(), 1):
+        t = 2000 * i
+        before = f"{i}.png"
+        assert cv2.imwrite(str(tmp_path / before), scene(i * 10))
+        digest = hashlib.sha256((tmp_path / before).read_bytes()).hexdigest()
+        events.append(dict(event(t, action, ()), key=key, duration_ms=80, frame_ref=before))
+        source = dict(frame_ref=before, captured_mono_ms=t-20, decision_mono_ms=t, choice=action,
+                      review_status="pending", candidate_review_status="pending", candidates_json=candidates)
+        rows.append(dict(id=str(i), session=session, source=source, hash=digest, first=i, last=i,
+                         action=action, skill=action, repeats=1, start_ms=t, late_ms=900, filter="",
+                         early={"dx": 2}, effect={"dx": 3}, before=before, after="early.png", late="late.png"))
+    for name in ("early.png", "late.png"):
+        assert cv2.imwrite(str(tmp_path / name), scene())
+    (tmp_path / f"{session}.events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in [{}, *events]), encoding="utf8")
+    sessions = [dict(session=session, knowledge="test", preset="p")]
+    dest = tmp_path / "bundle"
+    demo.export_keyboard(rows, sessions, tmp_path, dest, 1)
+    data = [json.loads(line) for line in (dest / "keyboard.jsonl").read_text(encoding="utf8").splitlines()]
+    assert {item["action"] for item in data} == set(bindings)
+    for item in data:
+        for field in ("before", "after", "late"):
+            assert hashlib.sha256((dest / item[field]).read_bytes()).hexdigest() == item[field + "_sha256"]
+    with (dest / "review_candidates.csv").open(encoding="utf-8-sig") as f:
+        drafts = list(csv.DictReader(f))
+    assert len(drafts) == 6 and all(not r["choice"] and "keys" not in r for r in drafts)
+    with pytest.raises(FileExistsError):
+        demo.export_keyboard(rows, sessions, tmp_path, dest, 1)
+    with pytest.raises(ValueError, match="独立片段"):
+        demo.export_keyboard(rows, sessions, tmp_path, tmp_path / "short", 2)
+    assert not (tmp_path / "short").exists()
 
 
 def test_review_is_offline_and_pending(tmp_path: Path):

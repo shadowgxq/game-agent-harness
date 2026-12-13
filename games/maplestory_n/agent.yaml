@@ -23,12 +23,21 @@ public:
 
 scopes:
   navigation: [move_left, move_right, jump, expand_tracker]
-  training: [move_left, move_right, jump, primary_skill, wings, scurvy_summons, siege_bomber, pickup]
+  training: [move_left, move_right, jump, primary_skill, wings, scurvy_summons, siege_bomber, roll_of_the_dice, pickup]
   observation: []
 
-# Each tap and repeat gap gets its own bounded offset. A held modifier
-# starts 0..lead_max_ms before the first tap and spans the complete chord.
-button_timing: {pulse_jitter_ms: 8, gap_jitter_ms: 5, lead_max_ms: 4}
+# Local training event only. These are never general-purpose model actions.
+rune_interaction: true
+
+# Sample each press at execution. Recorded holds replace the default pulse jitter.
+button_timing: {pulse_jitter_ms: 20, gap_jitter_ms: 0, lead_max_ms: 12}
+
+# All verified two- and three-cast holds. One entry per observation gives 15:10 weighting.
+primary_hold:
+  display_name: Blunderbuster
+  mp_cost: 32
+  holds_ms: [939, 1006, 1061, 1100, 1102, 1114, 1116, 1117, 1131, 1142, 1144, 1176, 1232, 1291, 1490,
+             1614, 1633, 1757, 1794, 1862, 1892, 1911, 1928, 1973, 1975]
 
 # Watchdogs only. Normal walks end when the requested displacement is visible.
 walk_limits: {stall_ms: 700, timeout_ms: 5000}
@@ -98,15 +107,48 @@ demonstration_actions:
 actions:
   move_left: {description: 同平台向左移动指定距离, settle: 320, effect: progress_left}
   move_right: {description: 同平台向右移动指定距离, settle: 320, effect: progress_right}
-  jump: {description: 无方向单跳, pulse: 90, settle: 700}
+  jump:
+    description: 无方向单跳
+    pulse: 90
+    settle: 700
+    # Two-tap gestures only. Each recorded row is [first hold, release gap, second hold].
+    pair_samples_ms:
+      - [65, 114, 306]
+      - [73, 200, 146]
+      - [62, 102, 325]
+      - [75, 124, 450]
+      - [65, 101, 339]
+      - [97, 113, 601]
+      - [89, 109, 583]
+      - [97, 86, 131]
+      - [70, 102, 644]
+      - [79, 117, 922]
+      - [80, 111, 325]
+      - [87, 118, 118]
+      - [71, 95, 504]
+      - [45, 127, 165]
+      - [85, 113, 94]
+      - [97, 99, 457]
+      - [75, 89, 214]
+      - [79, 108, 839]
+      - [100, 80, 118]
+      - [97, 103, 124]
+      - [58, 111, 539]
   expand_tracker: {description: 展开历程任务提示, pulse: 55, settle: 450, effect: tracker_open}
   primary_skill: {description: 玩家当前主攻技能, pulse: 110, settle: 670, slot: true}
-  wings: {description: 高跳, pulse: 426.5, pulse_jitter_ms: 5, settle: 1080, slot: true}
+  wings:
+    description: 高跳
+    pulse: 426.5
+    settle: 1080
+    slot: true
+    # Observations within the empirical 10th–90th percentiles of 48 W holds.
+    hold_samples_ms: [251, 257, 259, 286, 342, 349, 350, 356, 360, 363, 367, 380, 390,
+                      399, 400, 405, 416, 418, 424, 429, 454, 456, 461, 464, 474, 490,
+                      512, 531, 540, 545, 583, 585, 597, 603, 618, 621, 646, 650]
   siege_bomber: {description: 定点召唤, pulse: 110, settle: 670, slot: true}
   scurvy_summons: {description: 随行召唤, pulse: 110, settle: 670, slot: true}
+  roll_of_the_dice: {description: E 键召唤, pulse: 110, settle: 670, slot: true}
   pickup: {description: 拾取, pulse: 95, settle: 350}
-health_required: [training]
-resources: {min_hp: 0.60, min_mp: 0.18}
 signals: [unknown, normal, obstructed, warning, rune, curse, buff, other]
 targets: [unknown, left, right, both, above, below, upper_left, upper_right, lower_left, lower_right, none]
 

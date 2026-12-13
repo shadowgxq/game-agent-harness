@@ -68,12 +68,13 @@ MODEL = (Field("run-id", "实验 ID", "baseline_val_v1"), Field("model-label", "
 SERVER = Field("worker-url", "本机模型地址", "http://127.0.0.1:8080/v1/chat/completions")
 MAPLE = (Field("instruction", "任务指令", "在当前地图练级", required=True),
          choice("scope", "可用范围", "training", "navigation", "observation"),
-         Field("seconds", "时限 / 秒", "60", "int"), Field("focus-timeout", "前台等待 / 秒", "30", "int"),
+         Field("seconds", "时限 / 秒（练级 0 不限）", "0", "int"), Field("focus-timeout", "前台等待 / 秒", "30", "int"),
          Field("task-id", "任务 ID"), Field("resume", "恢复匹配的暂停任务", "1", "flag"),
          Field("pause-on-limit", "到时暂停，保留计划", "1", "flag"),
+         Field("stay-resident", "练级失焦后自动前置并继续", "1", "flag"),
          Field("live-input", "真实键鼠", "1", "flag"),
          Field("cloud", "启用 Sol 与 Luna 云端文本规划", "1", "flag"),
-         Field("web", "允许 Research 检索公开资料", "1", "flag"),
+         Field("web", "允许 Research 检索公开资料", "", "flag"),
          Field("character", "本地角色代号", "local_main", required=True), PROFILE,
          Field("key-preset", "键位预设", "data/keybindings/current.yaml", "file", True))
 MAPLE_DEFAULTS = {field.name: field.default for field in MAPLE}
@@ -171,7 +172,7 @@ GROUPS = {
              (Field("report", "任务报告", kind="files", required=True),)),
     ),
     "窗口任务": (
-        Task("maple", "冒险岛 N 任务", "启动或继续时自动切到游戏。切出后尝试暂停，按 F12 结束。", MAPLE,
+        Task("maple", "冒险岛 N 任务", "练级默认失焦松键，尝试自动切回游戏继续。按 F12 结束。", MAPLE,
              "确认后将尝试还原并激活所选游戏窗口，按授权范围移动、跳跃、使用快捷键或点击任务提示。请核对角色和键位。"),
         Task("manual", "手动移动检查", "按脚本提示手动按一次右方向键。只观察画面反馈，不发送输入。"),
         Task("input", "独立键鼠自检", "默认只检查 Python 3.13 及输入服务。启用输入后，请保持测试窗口在前台。", (INPUT,),
@@ -230,6 +231,10 @@ def build_command(task: Task, values: dict[str, str], *, validate: bool = True) 
             continue
         option = "--" + field.name
         if field.kind == "flag":
+            if key == "maple" and field.name == "stay-resident" and (
+                values.get("scope") != "training" or values.get("live-input") != "1"
+            ):
+                continue
             if key == "maple" and field.name == "live-input" and values.get("scope") not in ("navigation", "training"):
                 continue
             if value == "1":

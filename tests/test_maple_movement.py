@@ -10,69 +10,46 @@ import cv2
 import numpy as np
 import pytest
 
-from game_agent_harness.decision import VisualWorker, valid_steps
+from game_agent_harness.decision import VisualWorker, compile_options
 from game_agent_harness.input_service import FakeInputService
-from game_agent_harness.maple_movement import Walk, action_schema, valid_action
+from game_agent_harness.maple_movement import Walk
 from game_agent_harness.maple_task import TaskSession, task_config
 from tests.test_agent import agent_env as agent_env  # noqa: PLC0414 - registers the env fixture
-from tests.test_maple_operations import pack, setup_operation
+from tests.test_maple_operations import Observer, pack, setup_operation
 
 
-def walk(distance, action="move_right"):
-    return {"action": action, "distance_px": distance}
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "move_left",
-        "move_right_near",
-        walk(0),
-        walk(173),
-        walk(False),
-        walk(3.5),
-        walk(3, "jump"),
-        walk(3, "move_left"),
-        dict(walk(3), ms=80),
-        {},
-        None,
-        ["jump"],
-    ],
-)
-def test_require_distance_and_current_permission(bad):
-    assert not valid_action(bad, ["move_right", "jump"])
-    assert not valid_steps(["jump", bad, "jump"], ["move_right", "jump"])
-
-
-@pytest.mark.parametrize("sequence", [True, False])
-def test_worker_distance_choice_and_schema(sequence):
-    value = [walk(12), "jump", "jump"] if sequence else walk(12)
-    field = "steps" if sequence else "choice"
+@pytest.mark.parametrize("value", ["move_left_4", "wait", "stop", "request_review",
+                                   ["jump"] * 3, "move_left", "move_right_12", {"distance_px": 3}, None])
+def test_worker_distance_choice_and_schema(value):
+    from game_agent_harness.contracts import CandidateSnapshot
+    from game_agent_harness.worker import WorkerError
+    snapshot = CandidateSnapshot("cs", "s", 1, "f", 100, compile_options(
+        {"move_left": "左", "move_right": "右", "jump": "跳"}, (190, 60)))
+    assert "move_right_4" not in snapshot.option_ids()
+    assert snapshot.resolve("move_left_4").args == {"distance_px": 4}
 
     class Capacity:
         def measure(self, prompt, *args, **kwargs):
-            assert "distance_px" in prompt and "小地图" in prompt
-            return {"fits": True, "output": 500}
+            assert "distance_px" in prompt and "CandidateSet: cs" in prompt
+            return {"fits": True, "output": 100}
 
     def transport(url, headers, payload, timeout):
-        schema = payload["response_format"]["json_schema"]["schema"]["properties"][field]
-        if sequence:
-            schema = schema["anyOf"][0]["items"]
-        strings, left, right = schema["anyOf"]
-        assert "move_left" not in strings["enum"]
-        assert left["properties"]["distance_px"]["maximum"] == 81
-        assert right["properties"]["distance_px"]["maximum"] == 91
-        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({field: value})}}]}
+        spec = payload["response_format"]["json_schema"]
+        assert spec["name"] == "skill_choice_v1"
+        assert spec["schema"]["properties"]["choice"]["enum"] == list(snapshot.option_ids())
+        raw = json.dumps({"choice": value}) if value is not None else '{"steps":["jump","jump","jump"]}'
+        return {"choices": [{"finish_reason": "stop", "message": {"content": raw}}]}
 
-    worker = VisualWorker(
-        "http://127.0.0.1:1/v1/chat/completions", "test", 2000, capacity=Capacity(), transport=transport
-    )
+    worker = VisualWorker("http://127.0.0.1:1/v1/chat/completions", "test", 2000,
+                          capacity=Capacity(), transport=transport)
     image = cv2.imencode(".png", np.zeros((40, 40, 3), np.uint8))[1].tobytes()
-    plan = {"objective": "向右走", "success": "到达", "constraint": "", "interrupt": "", "state_fields": []}
-    actions = {"move_left": "左", "move_right": "右", "jump": "跳"}
-    decide = worker.plan_steps if sequence else worker.choose
-    assert decide(image, plan, {"walk_origin": (100, 60)}, actions, None)[0] == value
-    assert action_schema(["move_left"], 100)["type"] == "object"
+    plan = {"objective": "向左走", "success": "到达", "constraint": "", "interrupt": "", "state_fields": []}
+    args = image, plan, {"scene_id": "test"}, snapshot, None
+    if value in snapshot.option_ids():
+        assert worker.choose(*args)[0] == value
+    else:
+        with pytest.raises(WorkerError):
+            worker.choose(*args)
 
 
 @pytest.mark.parametrize(
@@ -88,10 +65,10 @@ def test_discontinuity_does_not_complete_walk(xy, reason):
     assert Walk((100, 60), 1, 6, 0).update(xy, 40, 700) == reason
 
 
-def place_dot(image, x):
+def place_dot(image, x, y=47):
     if x is None:
         return
-    dot = image[44:50, x - 3 : x + 3]
+    dot = image[y - 3 : y + 3, x - 3 : x + 3]
     dot[:] = (34, 238, 255)
     dot[0, :2] = dot[0, -2:] = dot[-1, :2] = dot[-1, -2:] = 0
     dot[1, 0] = dot[1, -1] = dot[-2, 0] = dot[-2, -1] = 0
@@ -99,6 +76,7 @@ def place_dot(image, x):
 
 def test_marker_required_and_unambiguous(env):
     p, pixels, m = setup_operation(env)
+    pixels[44:50, 97:103] = 0
     assert "move_left" not in p.timings and "move_right" not in p.timings
 
     def view():
@@ -113,8 +91,23 @@ def test_marker_required_and_unambiguous(env):
     m.close("stop", released=True)
 
 
+@pytest.mark.parametrize("x", [19, 20, 21, 190, 191])
+def test_minimap_edge_preserves_whole_dot_and_walk_boundary(env, x):
+    p, pixels, m = setup_operation(env)
+    pixels[44:50, 97:103] = 0
+    place_dot(pixels, x)
+    view = p.scene.read(pack(p, pixels, 1), "s")
+    assert view.xy == (x, 47)
+    outward = "move_left" if x < 100 else "move_right"
+    assert outward not in p.available(view)
+    place_dot(pixels, 90)
+    assert p.scene.read(pack(p, pixels, 2), "s").xy is None
+    m.close("stop", released=True)
+
+
 def test_stalled_direction_depends_on_position_not_plan_revision(env):
     p, pixels, m = setup_operation(env)
+    pixels[44:50, 97:103] = 0
     _, clock, _ = env
     session = TaskSession(task_config(True), clock, p, m, None, None, FakeInputService(clock), "s", 10)
     plan = {"actions": ["move_left", "move_right", "jump"]}
@@ -126,12 +119,10 @@ def test_stalled_direction_depends_on_position_not_plan_revision(env):
         return set(session._choices(view, dict(plan)))
 
     try:
-        session.blocked_walk = ("move_right", (122, 47), True)
-        assert choices(122) == {"jump"}
-        assert choices(None) == {"jump"}
-        assert choices(123) == {"jump"}
-        session.blocked_walk = ("move_right", (122, 47), False)
+        session.blocked_walk = ("move_right", (122, 47))
         assert choices(122) == {"jump", "move_left"}
+        assert choices(None) == {"jump"}
+        assert choices(123) == {"jump", "move_left"}
         assert choices(118) == set(plan["actions"])
         assert choices(122) == set(plan["actions"])
     finally:
@@ -142,20 +133,23 @@ def test_stalled_direction_depends_on_position_not_plan_revision(env):
 @pytest.mark.parametrize(
     "direction,distance,frames_per_pixel,scenario",
     [
-        ("move_left", 3, 1, "reached"),
-        ("move_right", 13, 1, "reached"),
-        ("move_right", 13, 3, "reached"),
+        ("move_left", 4, 1, "reached"),
+        ("move_right", 12, 1, "reached"),
+        ("move_right", 12, 3, "reached"),
         ("move_left", 4, 1, "marker_lost"),
-        ("move_right", 8, 1, "stalled"),
-        ("move_right", 8, 1, "focus_lost"),
-        ("move_right", 8, 1, "overshot"),
+        ("move_right", 12, 1, "stalled"),
+        ("move_right", 12, 1, "reversed"),
+        ("move_right", 12, 1, "platform_changed"),
+        ("move_right", 12, 1, "focus_lost"),
+        ("move_right", 12, 1, "overshot"),
         ("move_right", 100, 1, "outside_minimap"),
-        ("move_right", 8, 1, "walk_timeout"),
+        ("move_right", 12, 1, "walk_timeout"),
     ],
 )
 def test_single_hold_ends_on_observation(env, direction, distance, frames_per_pixel, scenario):
     _, clock, store = env
     p, pixels, m = setup_operation(env)
+    pixels[44:50, 97:103] = 0
     if scenario == "walk_timeout":
         p.walk_timeout_ms = 90
     backend = FakeInputService(clock)
@@ -175,28 +169,27 @@ def test_single_hold_ends_on_observation(env, direction, distance, frames_per_pi
                 n = (now - hold.acquired_mono_ms) // 20
                 if scenario == "marker_lost":
                     self.x = None
+                elif scenario == "reversed":
+                    self.x = 100 - sign * n
                 elif scenario not in ("stalled", "focus_lost"):
                     self.x = 100 + sign * (n // frames_per_pixel)
             elif scenario == "overshot" and self.x != 100:
                 self.x = 100 + sign * (distance + 4)
             if self.x not in frames:
                 raw = pixels.copy()
-                place_dot(raw, self.x)
+                y = 51 if scenario == "platform_changed" and self.x != 100 else 47
+                place_dot(raw, self.x, y)
                 frames[self.x] = pack(p, raw, 0)
             return replace(frames[self.x], frame_id=str(now), captured_mono_ms=now)
 
-    class Worker:
-        def observe(self, *args):
-            return "92"
-
-        def plan_steps(self, image, plan, state, choices, feedback):
+    class Worker(Observer):
+        def choose(self, image, plan, state, snapshot, feedback):
             calls.append(feedback)
-            decisions.append((state, choices))
+            decisions.append((state, {o.skill for o in snapshot.options}))
             if len(calls) > 1:
                 return "wait", {}
             assert state["walk_origin"] == (100, 47)
-            command = walk(distance, direction)
-            return [command, command if scenario == "reached" else "jump", "jump"], {}
+            return f"{direction}_{distance}", {}
 
     def check(window):
         if scenario == "focus_lost" and any(
@@ -212,9 +205,12 @@ def test_single_hold_ends_on_observation(env, direction, distance, frames_per_pi
     assert result["released"] and not backend.held_controls
     if scenario == "outside_minimap":
         assert not result["operations"]
-        assert store.since(m.task, kind="discard")[0]["cause"] == "outside_minimap"
+        assert result["reason"] == "invalid_choice"
         return
     (op,) = result["operations"]
+    budget = op["events"][0]["planned_hold_ms"]
+    assert p.walk_timeout_ms - 20 <= budget <= p.walk_timeout_ms
+    assert op["timing"]["duration_ms"] == budget
     assert op["distance_px"] == distance
     assert op["target_x"] == 100 + sign * distance
     if scenario == "focus_lost":
@@ -224,12 +220,20 @@ def test_single_hold_ends_on_observation(env, direction, distance, frames_per_pi
     assert [e["edge"] for e in op["events"]] == ["down", "up"]
     assert op["confirmed"] == (scenario == "reached")
     assert op["stop_reason"] == ("reached" if scenario == "overshot" else scenario)
+    if scenario == "marker_lost":
+        assert len(calls) == 1 and result["reason"] == "manager_required_offline"
+        return
     assert calls[-1]["motion"]["distance_px"] == distance
+    if scenario == "reversed":
+        assert result["results"][0]["status"] == "failed"
+        assert op["settled_dx"] == -2
+    if scenario == "platform_changed":
+        assert calls[-1]["motion"]["minimap_dy"] == 4
     if scenario == "stalled":
         state, choices = decisions[-1]
         assert state["blocked_walk"] == direction
-        assert "jump" in choices and "move_left" not in choices and "move_right" not in choices
+        assert "jump" in choices and "move_left" in choices and "move_right" not in choices
     if scenario == "reached":
         assert op["settled_dx"] == distance * sign
         assert op["events"][1]["ms"] == 20 * frames_per_pixel * distance
-        assert store.since(m.task, kind="discard")[0]["cause"] == "reobserve_after_walk"
+        assert len(calls) == 2

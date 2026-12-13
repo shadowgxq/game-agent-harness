@@ -53,6 +53,30 @@ def strokes(driver):
     return [bytes(call.args[2])[:4] for call in driver.interception_send.call_args_list]
 
 
+def test_keyboard_sdk_samples_once_per_timed_key(windows, monkeypatch):
+    from random import Random
+
+    rng = Mock(wraps=Random(14))
+    delays = []
+    monkeypatch.setattr(simulate_keyboard, "time", SimpleNamespace(sleep=delays.append))
+    with simulate_keyboard.Keyboard(timing_rng=rng) as keyboard:
+        keyboard.tap("a")
+        keyboard.tap("a")
+        keyboard.hold("w", .2)
+        keyboard.chord("shift", "w")
+        keyboard.down("left")
+        keyboard.up("left")
+        assert not keyboard._held
+    assert [call.args for call in rng.triangular.call_args_list] == [
+        (20, 61, 40.5), (20, 61, 40.5), (180, 221, 200.5), (1, 20, 10.5), (20, 61, 40.5)
+    ]
+    assert delays[0] != delays[1]
+    assert all(.020 <= delay <= .060 for delay in delays[:2])
+    assert .180 <= delays[2] <= .220
+    assert .001 <= delays[3] <= .019 and .030 <= delays[4] <= .070
+    assert delays[5:] == [.01, .01]
+
+
 def test_sdk_uses_extended_arrows_and_releases_before_close(session, windows):
     service, press = session
     _, driver = windows

@@ -14,5 +14,11 @@ input:
   backend: fake
 risk_guard:
   allowed_live_environment_kinds: [maplestory_n_window]
+runtime:
+  # Include the semantic gestures and all three passive choices, without truncation.
+  max_candidate_options: 20
+  control_hz: 30
+  rolling_window_ms: 200
+  prefetch_enabled: true
 worker:
   deadline_ms: 2400

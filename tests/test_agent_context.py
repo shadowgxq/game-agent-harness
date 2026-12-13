@@ -4,7 +4,7 @@ import json
 import threading
 
 from game_agent_harness.agent_context import aggregate, milestones
-from game_agent_harness.decision import compose
+from game_agent_harness.decision import decision_fields
 from tests.test_agent import NOTE, Roles, feedback, manager, plan, ready
 from tests.test_agent import agent_env as agent_env
 
@@ -15,8 +15,8 @@ def action(effect, *, confirmed=False):
         accepted=True,
         confirmed=confirmed,
         effect=effect,
-        before={"hp": 0.9, "mp": 0.7, "exp_bar": 20, "visible_slots": ["other"]},
-        after={"hp": 0.8, "mp": 0.6, "exp_bar": 23, "visible_slots": []},
+        before={"hp": 0.9, "mp": 0.7, "exp_total": 20, "visible_slots": ["other"]},
+        after={"hp": 0.8, "mp": 0.6, "exp_total": 23, "visible_slots": []},
         frame="private-frame",
         revision=1,
     )
@@ -28,7 +28,7 @@ def test_worker_keeps_only_requested_fields_and_important_conflicts():
     state = dict(
         mp=0.6,
         hp=0.8,
-        exp_bar=23,
+        exp_total=23,
         level_estimate="42",
         tracker="unknown",
         signals=["targets=left"],
@@ -36,47 +36,37 @@ def test_worker_keeps_only_requested_fields_and_important_conflicts():
         unconfirmed=["primary_skill"],
         frame="private-frame",
     )
-    text = compose(stage, state, {"move_left": "短移"}, prior, compact=True)
-    context = json.loads(text.split("\n", 1)[1])
-    assert context["当前"] == {"mp": 0.6, "绑定或槽位未确认": ["primary_skill"]}
-    assert context["上次"]["变化"] == {"mp": [0.7, 0.6]}
-    assert "位移证据" in context["上次"] and "绑定存在冲突" in text
-    assert all(key not in text for key in ("private-frame", "level_estimate", "tracker", "targets", "other"))
-    assert set(context["候选"]) == {"move_left", "wait", "request_review"}
+    goal, visible = decision_fields(stage, state, prior)
+    assert visible["mp"] == 0.6 and visible["unconfirmed"] == ["primary_skill"]
+    assert visible["previous"]["changes"] == {"mp": [0.7, 0.6]}
+    assert visible["previous"]["motion"]["terrain_dx"] == -5 and "绑定存在冲突" in goal
+    assert all(key not in str(visible) for key in ("private-frame", "level_estimate", "tracker", "targets", "other"))
 
 
-def test_sequence_manual_keeps_feedback_and_limits_examples_to_local_training():
+def test_single_choice_preserves_local_manual_and_constraints():
     stage = plan(operation_note="本机示范", state_fields=["hp"])
-    options = {"jump_left": "左连跳", "jump_right": "右连跳"}
-    last = action("unknown") | {"executed": ("jump_left", "jump_right")}
-    for compact in (False, True):
-        prompt = compose(stage, {}, options, last, compact=compact, sequence=True)
-        assert "本机示范" in prompt and "jump_left=左连跳，jump_right=右连跳" in prompt
-        assert "已执行顺序" in prompt and "wait" in prompt and "request_review" in prompt
-        assert stage["interrupt"] in prompt and stage["constraint"] in prompt
-        assert "private-frame" not in prompt and "primary_skill" not in prompt
-    assert "本机示范" not in compose(stage, {}, options, last)
+    goal, visible = decision_fields(stage, {}, action("unknown"))
+    assert "本机示范" in goal and stage["interrupt"] in goal and stage["constraint"] in goal
+    assert "private-frame" not in str(visible)
+    assert visible["previous"]["effect"] == "unknown"
 
 
 def test_repeated_actions_keep_factual_span_without_prescribing_a_choice(env):
-    stage = plan(state_fields=["mp", "exp_bar"], actions=["move_left", "move_right"])
+    stage = plan(state_fields=["mp", "exp_total"], actions=["move_left", "move_right"])
     m = manager(env, Roles(stage))
     m.start("scene", {}, {})
     ready(m)
     for n in range(9):
         entry = action("unknown")
-        entry["before"].update(mp=90 - n, exp_bar=995)
-        entry["after"].update(mp=89 - n, exp_bar=995)
+        entry["before"].update(mp=90 - n, exp_total=995)
+        entry["after"].update(mp=89 - n, exp_total=995)
         m.record(entry)
-    for compact in (False, True):
-        raw = compose(stage, {}, {"move_left": "左移", "move_right": "右移"}, m.worker_feedback(), compact=compact)
-        context = json.loads(raw.split("\n", 1)[1])
-        assert context["上次"] == {
-            "动作": "move_left", "效果": "unknown", "同动作次数": 9, "效果已确认次数": 0,
-            "首尾读数": {"mp": [90, 81], "exp_bar": [995, 995]},
-        }
-        assert "private-frame" not in raw and "visible_slots" not in raw
-        assert set(context["候选"]) == {"move_left", "move_right", "wait", "request_review"}
+    _, visible = decision_fields(stage, {}, m.worker_feedback())
+    previous = visible["previous"]
+    assert previous["action"] == "move_left" and previous["effect"] == "unknown"
+    assert previous["count"] == 9 and previous["confirmed_count"] == 0
+    assert previous["readings"] == {"mp": [90, 81], "exp_total": [995, 995]}
+    assert "private-frame" not in str(visible) and "visible_slots" not in str(visible)
     m.record(dict(action("unknown"), action="move_right"))
     assert "span" not in m.worker_feedback()
     m.close("stop", released=True)
@@ -271,7 +261,7 @@ def test_no_positive_strategy_from_key_delivery_alone(env):
 
 def test_opposing_resource_trends_survive_unknown_effects():
     event = dict(kind="feedback", **action("unknown"))
-    opposite = dict(event, after={"mp": 0.95, "hp": 0.8, "exp_bar": 23})
+    opposite = dict(event, after={"mp": 0.95, "hp": 0.8, "exp_total": 23})
     result = aggregate([event, opposite, opposite])
     assert len(result["evidence"]) == 2
     assert result["actions"]["move_left"]["unknown"] == 3

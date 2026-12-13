@@ -4,6 +4,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/pytest-of-*/
 .mypy_cache/
 .ruff_cache/
 .coverage
@@ -32,6 +33,7 @@ data/
 adapters/
 checkpoints/
 reports/
+/MOUSE_VERIFY_RESULT.txt
 frames/
 screenshots/
 # Keep the reference checklist, never raw game screenshots.

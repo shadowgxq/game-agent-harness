@@ -52,6 +52,8 @@ FONT = "Microsoft YaHei UI"
 MONO = "Consolas"
 OBSERVE = "画面观察"
 TASK_STOPS = {
+    "manual_takeover": ("已停止", "已按 F12 退出，键鼠已释放。"),
+    "unreadable_hud": ("状态栏不清晰", "无法识别等级区域。请检查界面缩放和遮挡。"),
     "manager_required_offline": ("Manager 未启用", "当前步骤需要 Manager 决策。可在窗口任务中开启 Sol 与 Luna 云端规划后重试。"),
     "completion_unverified": ("未确认完成", "当前证据不足以确认目标已完成。请核对场景和任务目标。"),
     "stale_observation": ("画面过期", "未及时取得新画面，已停止操作。请检查实时预览是否持续更新。"),
@@ -230,7 +232,7 @@ class TaskHome(tk.Frame):
         self.next.pack(side="right", padx=8)
         self.quick = button(row, "只读运行", lambda: self.configure_task("read_only"), bg="white", fg=TEAL)
         self.quick.pack(side="right")
-        label(center, "默认在当前地图练级，启动前会确认云端调用和真实键鼠。只读运行仅在本机分析画面。", color=MUTED).pack(anchor="w")
+        label(center, "默认持续练级，失焦后尝试自动切回。按 F12 停止。启动前会确认云端调用和真实键鼠。", color=MUTED).pack(anchor="w")
         try:
             roles, endpoint = cloud_roles()
             text = "     ".join(f"{k.title()}  {v}" for k,v in roles.items()) + "    ·    " + urlsplit(endpoint).hostname
@@ -806,6 +808,10 @@ class Workbench:
             self.write(f"无法运行「{self.task.title}」  {exc}\n", "error")
             self.log.see("end")
             return
+        values = {k: v.strip() for k, v in self.values().items()}
+        live = "--live-input" in argv
+        continuous = (key == "maple" and live and values["scope"] == "training"
+                      and int(values["seconds"] or "0") == 0)
         if key == "maple" and "--cloud" in argv:
             try:
                 roles, endpoint = cloud_roles()
@@ -814,20 +820,26 @@ class Workbench:
                 return
             notice = (f"将目标、文本战况与相关本地知识发送到 {urlsplit(endpoint).hostname}，可能产生费用。"
                       f"\nSol   {roles['sol']}     Luna   {roles['luna']}\n不上传截图。")
+            if continuous:
+                notice += "\n本次练级不限时，运行期间可能多次调用云端模型并产生费用。"
             if "--web" in argv:
                 notice += f"\nResearch   {roles['research']} 可独立检索公开资料。"
             if not messagebox.askokcancel("允许本次云端调用", notice, default="cancel", parent=self.root):
                 return
-        values = {k: v.strip() for k, v in self.values().items()}
-        live = "--live-input" in argv
         if key == "maple":
             values["live-input"] = "1" if live else ""
         elif live:
             self.variables[key, "live-input"].set("")
         if self.task.confirm and (live or "live-input" not in self.values()):
-            warning = self.task.confirm + ("\n按 F12 或切出目标窗口停止。" if live else "")
+            warning = self.task.confirm
+            if "--stay-resident" in argv:
+                warning += "\n失焦会松键并尝试切回游戏，前台稳定后自动继续。按 F12 停止。"
+            elif live:
+                warning += "\n按 F12 或切出目标窗口停止。"
             if key == "maple":
                 warning += f"\n目标窗口  {target}\n任务  {values['instruction']}  ·  {values['scope']}"
+                if continuous:
+                    warning += "\n持续运行，血量和蓝量只作记录。请确认游戏内自动补给已就绪。"
             elif key == "demo":
                 warning += f"\n目标窗口  {target}\n键位  {values['key-preset']}\n素材目录  {values['output-dir']}"
                 if values.get("allow-admin-controls") == "1":
@@ -894,7 +906,9 @@ class Workbench:
             self.write(f"无法启动  {exc}  请检查 {argv[0]}。\n", "error")
             return
         if self.job.live_input:
-            self.write("真实输入已启用。请按 F12 或切出目标窗口停止，等待脚本完成释放。\n", "error")
+            notice = ("失焦后尝试自动切回游戏。按 F12 停止。" if "--stay-resident" in argv
+                      else "请按 F12 或切出目标窗口停止，等待脚本完成释放。")
+            self.write("真实输入已启用。" + notice + "\n", "error")
         self.refresh()
 
     def forward(self, key, values):
@@ -1044,6 +1058,8 @@ class Workbench:
                         if record.get("kind") == "task":
                             self.paused.pop(record["task"], None)
                         kind = record.get("kind")
+                        if kind == "resident_exit" and job.outcome and record["reason"] != "pause":
+                            job.outcome.update(status="closed", reason=record["reason"])
                         if kind == "demo_progress":
                             job.phase = f"已采集 {record['actions']} 次动作"
                             recent = record["recent"] or "暂无"
@@ -1066,6 +1082,13 @@ class Workbench:
                                  "replan":"Manager 重新规划",
                                  "research":"后台检索", "summary":"任务总结", "end":"输入已停止",
                                  "feedback":"战况", "choice":"Qwen 决策", "discard":"已废弃"}.get(record.get("kind"))
+                        if kind == "waiting_focus" and record.get("resident"):
+                            label = "已松键，等待游戏恢复前台"
+                        elif kind == "focus_requested":
+                            label = "已请求自动前置"
+                        elif kind == "focus_restored":
+                            label = "已回到游戏，重新核对画面"
+                            job.outcome = None
                         if label:
                             event = label + "  " + event
                     except (ValueError, KeyError, TypeError):
@@ -1089,7 +1112,7 @@ class Workbench:
     def close(self):
         if self.job:
             if self.job.live_input:
-                messagebox.showinfo("任务运行中", "请按 F12 或切出目标窗口停止，待键鼠释放后关闭工作台。", parent=self.root)
+                messagebox.showinfo("任务运行中", "请按 F12 停止，待键鼠释放后关闭工作台。", parent=self.root)
                 return
             if not messagebox.askokcancel("退出工作台", "停止当前任务并退出？未完成的输出可能不完整。",
                                          default="cancel", parent=self.root):

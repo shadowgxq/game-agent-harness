@@ -40,6 +40,7 @@ class SkillStatus(str, Enum):
     CANCELLED = "cancelled"
     ABORTED_RISK = "aborted_risk"
     EXPIRED = "expired"
+    UNKNOWN = "unknown"
 
 
 class LabelSource(str, Enum):

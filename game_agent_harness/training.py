@@ -196,7 +196,6 @@ def _freeze_vision_parameters(model: Any) -> int:
 def _build_vision_sft_collator(processor: Any, *, verify_supervised_tokens: bool = True):
     """Build a collator that decodes PIL images and masks non-assistant tokens with -100."""
     from PIL import Image  # type: ignore[import-not-found]
-    import torch  # type: ignore[import-not-found]
 
     pad_id = getattr(processor.tokenizer, "pad_token_id", None)
 

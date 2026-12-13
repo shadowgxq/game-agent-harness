@@ -37,11 +37,15 @@ def _default_worker_transport(
     headers: dict[str, str],
     payload: dict[str, Any],
     timeout_s: float,
+    *,
+    client: httpx.Client | None = None,
 ) -> dict[str, Any]:
+    if client is None:
+        with httpx.Client(trust_env=False, follow_redirects=False) as session:
+            return _default_worker_transport(url, headers, payload, timeout_s, client=session)
     try:
-        with httpx.Client(timeout=timeout_s, trust_env=False, follow_redirects=False) as client:
-            resp = client.post(url, json=payload, headers=headers)
-            resp.raise_for_status()
+        resp = client.post(url, json=payload, headers=headers, timeout=timeout_s)
+        resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         raise WorkerError(f"Worker HTTP error status={exc.response.status_code}") from None
     except httpx.TimeoutException:

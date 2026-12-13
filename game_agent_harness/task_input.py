@@ -98,7 +98,8 @@ def _input_loop(pipe, target: WindowInfo | None, lease_ms: int, kind: str, keys,
 
     def permitted():
         nonlocal fault
-        fault = fault or check_window(target)
+        fault = fault or (check_window(target, gameplay_only=True) if kind == "maplestory_n_window"
+                          else check_window(target))
         return fault is None
 
     if not permitted():

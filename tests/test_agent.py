@@ -368,7 +368,10 @@ def test_visual_context_no_text_limit_and_no_silent_truncation():
     )
     img = cv2.imencode(".jpg", np.zeros((270, 710, 3), np.uint8))[1].tobytes()
     objective = "测试长冲突" * 300
-    args = img, plan(constraint=objective), dict(minimap_xy=[1, 2]), {}, None
+    from game_agent_harness.contracts import CandidateSnapshot
+    from game_agent_harness.decision import compile_options
+    snapshot = CandidateSnapshot("cs", "s", 1, "frame", 1, compile_options({}, None))
+    args = img, plan(constraint=objective), dict(scene_id="scene", minimap_xy=[1, 2]), snapshot, None
     assert w.choose(*args)[0] == "request_review"
     assert "minimap_xy" not in calls[-1] and objective in calls[-1]
     cap.fits = False
@@ -449,7 +452,7 @@ def test_session_rechecks_before_actuation(env, mode):
                 return "request_review", {}
             if mode == "unknown":
                 return "unavailable", {}
-            return ("expand_tracker" if mode == "tracker" else {"action": "move_left", "distance_px": 4}), {}
+            return ("expand_tracker" if mode == "tracker" else "move_left_4"), {}
 
     def check(window):
         if mode == "lost" and backend.held_controls:
@@ -603,7 +606,7 @@ def test_offline_observation_reports_facts_without_asking_for_actions(env):
     assert not any(e.event_type in ("keydown", "mousedown", "mouse_move") for e in backend.events)
 
 
-@pytest.mark.parametrize("choice", [{"action": "move_left", "distance_px": 3}, "wait", "request_review"])
+@pytest.mark.parametrize("choice", ["move_left_4", "wait", "request_review"])
 def test_read_only_never_dispatches_a_key(env, choice):
     p, clock, store = env
     m = manager(env, None)
@@ -743,11 +746,11 @@ def test_nonblocking_research_never_delays_authorized_stage(env):
 
 @pytest.mark.parametrize("answer,reason", [("unknown", "completion_unverified"), ("yes", "completed")])
 def test_completion_needs_visible_evidence(env, answer, reason):
-    c = Roles(plan(decision="observe"), plan(decision="complete"), plan(decision="complete"))
+    c = Roles(plan(decision="observe", objective="private-goal"), plan(decision="complete"), plan(decision="complete"))
     m = manager(env, c)
     m.start("scene", {}, {})
     ready(m)
-    m.request_review("inspection", "frame", {"inspection": {"answer": answer}})
+    m.request_review("inspection", "frame", {"inspection": {"question": "private-goal", "answer": answer}})
     with pytest.raises(Halt, match=reason):
         ready(m)
     assert len(c.calls) == (3 if answer == "unknown" else 2)

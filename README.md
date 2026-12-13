@@ -14,7 +14,7 @@
 
 首页、画面观察和冒险岛窗口任务共用窗口选择。只读预览与实时观察可跟随窗口移动并重连。游戏重启后点「重新捕获」并重新选择窗口。任务失焦时会停止输入，只有已确认释放键鼠且保存了可继续计划的任务才能恢复。详见[窗口与暂停操作](docs/WORKBENCH.md)。
 
-工作台默认开启云端规划和公开资料检索，确认后可能产生费用。Sol 负责首次规划和总结，Luna 复盘并处理 Qwen 的主动求助，Research 按需检索公开资料。见 [Agent 运行机制](docs/AGENT_CONTEXT_DESIGN.md)。
+工作台默认开启云端规划，确认后可能产生费用。公开资料检索默认关闭，需要时单独开启。Sol 负责首次规划和总结，Luna 复盘并处理 Qwen 的主动求助，Research 按需检索公开资料。见 [Agent 运行机制](docs/AGENT_CONTEXT_DESIGN.md)。
 
 - **数据处理**支持视频抽帧、截图导入、生成标注表、合并人工审核结果、校验、冻结与导出 SFT。
 - **模型训练与评估**支持检查环境、生成计划、小步试训、LoRA 训练、单图推理及冻结集评估。左下角可启停本机模型服务。
@@ -30,6 +30,8 @@
 - 数据由图片、审核后的 JSONL 和划分清单组成。按原始会话分组，样本量由实验设计决定。[500 条示例](configs/dataset_500.yaml)按约 400/50/50 划分训练、验证和测试集。
 - 对比同规格原模型和 LoRA 模型，分别记录推理和训练的显存用量。YOLO 和 SAM 2 可辅助标注。
 - 窗口任务用 `SOL_MODEL`、`LUNA_MODEL` 和 `RESEARCH_MODEL` 配置角色。离线回放与实时观察使用独立的本地测试计划。
+
+[冒险岛 N 视觉验收记录](docs/VISUAL_REVIEW.md)列出单次决策、经验数字复核、任务进度和真实窗口的验证范围。
 
 冒险岛 N 有[离线回放](configs/maplestory_offline.yaml)、[窗口观察](configs/maplestory_window_observe.yaml)和[独立窗口任务](configs/maplestory_task.yaml)三种配置。窗口任务的授权、当前键位、时限、暂停与恢复见[运行说明](docs/MAPLE_LEVELING.md)。
 
